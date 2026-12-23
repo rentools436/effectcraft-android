@@ -13,15 +13,22 @@
 
 #[path = "../../effectcraft/src/audio_out.rs"]
 mod audio_out;
+#[path = "../../effectcraft/src/launch_guard.rs"]
+mod launch_guard;
 
+#[cfg(test)]
+#[allow(dead_code)]
+fn test_child_spawn_lock() {}
+
+use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use android_activity::AndroidApp;
 use effectcraft_ui_egui::EffectcraftApp;
 use serde_json::json;
-use winit::platform::android::EventLoopBuilderExtAndroid;
 
 /// Fallback 2D texture limit when `/proc/meminfo` cannot be read.
 const DEFAULT_MOBILE_MAX_TEX_DIM: u32 = 8192;
@@ -31,6 +38,25 @@ const LOW_RAM_MAX_TEX_DIM: u32 = 4096;
 /// Android `ComponentCallbacks2` trim-memory thresholds.
 const TRIM_MEMORY_RUNNING_LOW: i32 = 10;
 const TRIM_MEMORY_RUNNING_CRITICAL: i32 = 15;
+const TRIM_MEMORY_MODERATE: i32 = 60;
+const TRIM_MEMORY_COMPLETE: i32 = 80;
+
+const MAX_LOGCAT_BYTES: usize = 3900;
+const MAX_EXTERNAL_LOG_BYTES: u64 = 4 * 1024 * 1024;
+
+#[link(name = "log")]
+unsafe extern "C" {
+    fn __android_log_write(
+        prio: std::ffi::c_int,
+        tag: *const std::ffi::c_char,
+        text: *const std::ffi::c_char,
+    ) -> std::ffi::c_int;
+}
+
+#[link(name = "android")]
+unsafe extern "C" {
+    fn ANativeActivity_finish(activity: *mut std::ffi::c_void);
+}
 
 static PENDING_OPEN_DIRTY: AtomicBool = AtomicBool::new(false);
 static PENDING_SAVE_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -40,6 +66,7 @@ static CUTOUT_TOP_PX: AtomicI32 = AtomicI32::new(0);
 static CUTOUT_BOTTOM_PX: AtomicI32 = AtomicI32::new(0);
 static CUTOUT_LEFT_PX: AtomicI32 = AtomicI32::new(0);
 static CUTOUT_RIGHT_PX: AtomicI32 = AtomicI32::new(0);
+static EXTERNAL_LOG: OnceLock<Mutex<Option<(File, u64)>>> = OnceLock::new();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Java_ai_storyteller_effectcraft_android_EffectCraftActivity_nativePendingOpenDirty(
@@ -90,6 +117,107 @@ pub extern "C" fn Java_ai_storyteller_effectcraft_android_EffectCraftActivity_na
     LIFECYCLE_STATE.store(state, Ordering::Release);
 }
 
+fn android_log_write(level: log::Level, target: &str, msg: &str) {
+    let prio: std::ffi::c_int = match level {
+        log::Level::Error => 6,
+        log::Level::Warn => 5,
+        log::Level::Info => 4,
+        log::Level::Debug => 3,
+        log::Level::Trace => 2,
+    };
+    let mut combined = format!("{target}: {msg}").replace('\0', " ");
+    if combined.len() > MAX_LOGCAT_BYTES {
+        combined.truncate(combined.floor_char_boundary(MAX_LOGCAT_BYTES));
+    }
+    if let Ok(c_msg) = std::ffi::CString::new(combined) {
+        // SAFETY: `c"EffectCraft"` and `c_msg` are valid NUL-terminated C strings.
+        unsafe {
+            let _ = __android_log_write(prio, c"EffectCraft".as_ptr(), c_msg.as_ptr());
+        }
+    }
+}
+
+fn init_external_log(path: &Path) {
+    let _ = EXTERNAL_LOG.get_or_init(|| {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .ok();
+        Mutex::new(file.map(|f| (f, 0)))
+    });
+}
+
+// Never call `log::*!` inside this sink (it runs inside `Logger::log`).
+fn android_log_sink(level: log::Level, target: &str, msg: &str) {
+    android_log_write(level, target, msg);
+    let Some(slot) = EXTERNAL_LOG.get() else {
+        return;
+    };
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((file, written)) = guard.as_mut() else {
+        return;
+    };
+    let line = format!("{level:<5} {target}: {msg}\n");
+    let len = u64::try_from(line.len()).unwrap_or(u64::MAX);
+    if written.saturating_add(len) > MAX_EXTERNAL_LOG_BYTES {
+        let _ = file.write_all(b"--- external log reached 4 MiB cap ---\n");
+        *guard = None;
+        return;
+    }
+    if file.write_all(line.as_bytes()).is_err() {
+        *guard = None;
+        return;
+    }
+    *written = written.saturating_add(len);
+}
+
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+fn append_crash_file(dir: &Path, report: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("crash-rust.log"))
+    {
+        let _ = file.write_all(report.as_bytes());
+    }
+}
+
+fn write_crash_files(external_logs_dir: &Path, config_logs_dir: &Path, report: &str) {
+    append_crash_file(external_logs_dir, report);
+    append_crash_file(config_logs_dir, report);
+}
+
+fn install_panic_hook(external_logs_dir: PathBuf, config_logs_dir: PathBuf) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = format_panic_payload(info.payload());
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        let bt = std::backtrace::Backtrace::force_capture();
+        let report = format!(
+            "EffectCraft Android Rust panic\nversion: {}\nlocation: {location}\npayload: {payload}\n\nbacktrace:\n{bt}\n",
+            env!("CARGO_PKG_VERSION"),
+        );
+        android_log_write(log::Level::Error, "panic", &format!("{location}: {payload}"));
+        write_crash_files(&external_logs_dir, &config_logs_dir, &report);
+        previous(info);
+    }));
+}
+
 struct MobileBudgets {
     total_ram_mib: Option<u64>,
     gpu_upload_mb: u64,
@@ -127,48 +255,20 @@ fn compute_mobile_budgets(total_ram_mib: Option<u64>) -> MobileBudgets {
     }
 }
 
-fn take_signal_file(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let _ = std::fs::remove_file(path);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-#[unsafe(no_mangle)]
-pub fn android_main(app: AndroidApp) {
-    let files_dir = app
-        .internal_data_path()
-        .unwrap_or_else(|| PathBuf::from("/data/local/tmp/effectcraft"));
-    let config_dir = files_dir.join("config");
-    let projects_dir = files_dir.join("projects");
-    let imports_dir = files_dir.join("imports");
-    let cache_dir = files_dir
-        .parent()
-        .map(|p| p.join("cache"))
-        .unwrap_or_else(|| files_dir.join("cache"));
-
-    let _ = std::fs::create_dir_all(&config_dir);
-    let _ = std::fs::create_dir_all(&projects_dir);
-    let _ = std::fs::create_dir_all(&imports_dir);
-    let _ = std::fs::create_dir_all(&cache_dir);
-
-    let budgets = compute_mobile_budgets(read_total_ram_mib());
-    let saved_backend = std::fs::read_to_string(config_dir.join("graphics_backend.txt"))
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| matches!(s.as_str(), "vulkan" | "gl"));
-
+fn configure_startup_env(
+    files_dir: &Path,
+    cache_dir: &Path,
+    config_dir: &Path,
+    saved_backend: Option<&str>,
+    budgets: &MobileBudgets,
+) {
     // SAFETY: Called once on the single startup thread before winit or worker threads spawn.
     unsafe {
-        std::env::set_var("HOME", &files_dir);
-        std::env::set_var("TMPDIR", &cache_dir);
-        std::env::set_var("EFFECTCRAFT_CONFIG_DIR", &config_dir);
-        if std::env::var_os("WGPU_BACKEND").is_none()
-            && let Some(backend) = saved_backend.as_deref()
+        std::env::set_var("HOME", files_dir);
+        std::env::set_var("TMPDIR", cache_dir);
+        std::env::set_var("EFFECTCRAFT_CONFIG_DIR", config_dir);
+        if std::env::var_os("WGPU_BACKEND").is_none_or(|v| v.is_empty())
+            && let Some(backend) = saved_backend
         {
             std::env::set_var("WGPU_BACKEND", backend);
         }
@@ -185,34 +285,141 @@ pub fn android_main(app: AndroidApp) {
             std::env::set_var("EFFECTCRAFT_MAX_TEX_DIM", budgets.max_tex_dim.to_string());
         }
     }
+}
+
+fn take_signal_file(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let _ = std::fs::remove_file(path);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn android_main(app: AndroidApp) {
+    let files_dir = app
+        .internal_data_path()
+        .unwrap_or_else(|| PathBuf::from("/data/local/tmp/effectcraft"));
+    let external_dir = app
+        .external_data_path()
+        .unwrap_or_else(|| files_dir.clone());
+    let config_dir = files_dir.join("config");
+    let projects_dir = files_dir.join("projects");
+    let imports_dir = files_dir.join("imports");
+    let cache_dir = files_dir
+        .parent()
+        .map(|p| p.join("cache"))
+        .unwrap_or_else(|| files_dir.join("cache"));
+    let external_logs_dir = external_dir.join("Logs");
+    let config_logs_dir = effectcraft_engine::logging::log_dir(Some(&config_dir));
+
+    let _ = std::fs::create_dir_all(&config_dir);
+    let _ = std::fs::create_dir_all(&projects_dir);
+    let _ = std::fs::create_dir_all(&imports_dir);
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let _ = std::fs::create_dir_all(&external_logs_dir);
+
+    init_external_log(&external_logs_dir.join("effectcraft-android.log"));
+    effectcraft_engine::logging::set_extra_sink(android_log_sink);
+    effectcraft_engine::logging::install();
+    install_panic_hook(external_logs_dir.clone(), config_logs_dir.clone());
+
+    let budgets = compute_mobile_budgets(read_total_ram_mib());
+    let saved_backend = std::fs::read_to_string(config_dir.join("graphics_backend.txt"))
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "vulkan" | "gl"));
+    configure_startup_env(&files_dir, &cache_dir, &config_dir, saved_backend.as_deref(), &budgets);
 
     if let Err(e) = effectcraft_engine::logging::attach_session_log_with_header(
-        &effectcraft_engine::logging::log_dir(Some(&config_dir)),
+        &config_logs_dir,
         &format!("effectcraft-android {}\n", env!("CARGO_PKG_VERSION")),
     ) {
-        eprintln!("effectcraft-android: session log unavailable: {e}");
+        log::warn!("effectcraft-android: session log unavailable: {e}");
     }
 
-    log::info!(
-        "starting effectcraft-android {} (ram_mib={:?}, gpu_upload_mb={}, gpu_memcap_mb={}, max_tex_dim={}, files={})",
+    let backend_override = std::env::var_os("WGPU_BACKEND").filter(|v| !v.is_empty());
+    let launch = launch_guard::Launch::begin(Some(&config_dir), backend_override.is_some());
+    let on_gl = launch.backends == Some(eframe::wgpu::Backends::GL);
+
+    let startup_summary = format!(
+        "effectcraft-android {}\narch={}\nram_mib={:?}\ngpu_upload_mb={}\ngpu_memcap_mb={}\nmax_tex_dim={}\nfiles={}\nexternal={}\nbackend_override={:?}\nlaunch_source={:?}\nlaunch_backends={:?}\n",
         env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
         budgets.total_ram_mib,
         budgets.gpu_upload_mb,
         budgets.gpu_memcap_mb,
         budgets.max_tex_dim,
         files_dir.display(),
+        external_dir.display(),
+        backend_override,
+        launch.source,
+        launch.backends,
+    );
+    let _ = std::fs::write(external_logs_dir.join("startup.log"), &startup_summary);
+
+    log::info!(
+        "starting effectcraft-android {} (ram_mib={:?}, gpu_upload_mb={}, gpu_memcap_mb={}, max_tex_dim={}, backend_source={:?}, files={})",
+        env!("CARGO_PKG_VERSION"),
+        budgets.total_ram_mib,
+        budgets.gpu_upload_mb,
+        budgets.gpu_memcap_mb,
+        budgets.max_tex_dim,
+        launch.source,
+        files_dir.display(),
     );
 
-    if let Err(e) = run_android(app, config_dir, imports_dir, budgets.max_tex_dim) {
-        log::error!("effectcraft-android failed to run: {e}");
+    effectcraft_engine::text::fonts::scan_system_in_background();
+
+    let activity_ptr = app.activity_as_ptr();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_android(app, config_dir.clone(), imports_dir, budgets.max_tex_dim, launch)
+    }));
+    match outcome {
+        Ok(Ok(())) => log::info!("effectcraft-android: event loop exited normally"),
+        Ok(Err(e)) => {
+            if on_gl {
+                launch_guard::opengl_failed(Some(&config_dir));
+            }
+            let msg = format!("effectcraft-android failed to run: {e}\n");
+            log::error!("{msg}");
+            write_crash_files(&external_logs_dir, &config_logs_dir, &msg);
+        }
+        Err(payload) => {
+            let msg = format!(
+                "effectcraft-android panicked: {}\n",
+                format_panic_payload(&*payload),
+            );
+            android_log_write(log::Level::Error, "panic", &msg);
+            write_crash_files(&external_logs_dir, &config_logs_dir, &msg);
+        }
+    }
+
+    if !activity_ptr.is_null() {
+        // SAFETY: `activity_ptr` came from `AndroidApp::activity_as_ptr()` and stays valid
+        // until `android_main` returns to `android-activity`.
+        unsafe {
+            ANativeActivity_finish(activity_ptr);
+        }
     }
 }
 
-fn wgpu_options(default_max_tex_dim: u32) -> eframe::WgpuConfiguration {
+fn wgpu_options(
+    default_max_tex_dim: u32,
+    backends: Option<eframe::wgpu::Backends>,
+) -> eframe::WgpuConfiguration {
     use eframe::egui_wgpu::WgpuSetup;
     let mut config = eframe::WgpuConfiguration::default()
         .with_surface_config(eframe::SurfaceConfig::LOW_LATENCY);
     if let WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
+        // Keep Android restricted to a single backend so `create_surface` never touches
+        // the same `ANativeWindow` for both Vulkan and EGL simultaneously.
+        setup.instance_descriptor.backends = backends
+            .or_else(eframe::wgpu::Backends::from_env)
+            .unwrap_or(eframe::wgpu::Backends::VULKAN);
         // Match desktop: disable indirect call validation shader that can break mobile drivers.
         setup.instance_descriptor.flags = setup
             .instance_descriptor
@@ -240,18 +447,40 @@ fn wgpu_options(default_max_tex_dim: u32) -> eframe::WgpuConfiguration {
     config
 }
 
+fn install_gpu_callbacks(
+    cc: &eframe::CreationContext<'_>,
+    gpu_failures: &effectcraft_ui_egui::gpu_failure::GpuFailureBridge,
+) {
+    if let Some(rs) = &cc.wgpu_render_state {
+        log::info!("android GPU adapter: {:?}", rs.adapter.get_info());
+        let errors = gpu_failures.clone();
+        rs.device.on_uncaptured_error(Arc::new(move |error| {
+            let message = format!("uncaptured GPU error: {error}");
+            if errors.report(&message, false) {
+                log::error!("{message}");
+            }
+        }));
+        let lost = gpu_failures.clone();
+        rs.device.set_device_lost_callback(move |reason, message| {
+            lost.report(&format!("GPU device lost ({reason:?}): {message}"), true);
+        });
+    } else {
+        log::warn!("effectcraft-android: no wgpu render state; falling back to CPU rendering");
+    }
+}
+
 fn run_android(
     android_app: AndroidApp,
     config_dir: PathBuf,
     imports_dir: PathBuf,
     default_max_tex_dim: u32,
+    mut launch: launch_guard::Launch,
 ) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("EffectCraft"),
-        event_loop_builder: Some(Box::new(move |builder| {
-            builder.with_android_app(android_app);
-        })),
-        wgpu_options: wgpu_options(default_max_tex_dim),
+        android_app: Some(android_app),
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_options(default_max_tex_dim, launch.backends),
         ..Default::default()
     };
 
@@ -263,22 +492,7 @@ fn run_android(
             EffectcraftApp::install_ime_reset_hooks(&cc.egui_ctx);
 
             let gpu_failures = effectcraft_ui_egui::gpu_failure::GpuFailureBridge::new(&cc.egui_ctx);
-            if let Some(rs) = &cc.wgpu_render_state {
-                log::info!("android GPU adapter: {:?}", rs.adapter.get_info());
-                let errors = gpu_failures.clone();
-                rs.device.on_uncaptured_error(Arc::new(move |error| {
-                    let message = format!("uncaptured GPU error: {error}");
-                    if errors.report(&message, false) {
-                        log::error!("{message}");
-                    }
-                }));
-                let lost = gpu_failures.clone();
-                rs.device.set_device_lost_callback(move |reason, message| {
-                    lost.report(&format!("GPU device lost ({reason:?}): {message}"), true);
-                });
-            } else {
-                log::warn!("effectcraft-android: no wgpu render state; falling back to CPU rendering");
-            }
+            install_gpu_callbacks(cc, &gpu_failures);
 
             let mut session = effectcraft_host::session();
             session.check_footage_on_open = true;
@@ -308,6 +522,11 @@ fn run_android(
             }
 
             app.ui.start_screen = true;
+            if let Some(note) = launch.notice.take()
+                && app.ui.status.is_empty()
+            {
+                app.ui.status = note;
+            }
             if let Some(r) = recovery {
                 app.offer_recovery(r);
             }
@@ -327,6 +546,7 @@ fn run_android(
             Ok(Box::new(AndroidAppShell {
                 app,
                 imports_dir,
+                launch,
                 drawn: false,
                 last_lifecycle: 0,
                 last_cutout: (0, 0, 0, 0),
@@ -338,13 +558,14 @@ fn run_android(
 struct AndroidAppShell {
     app: EffectcraftApp,
     imports_dir: PathBuf,
+    launch: launch_guard::Launch,
     drawn: bool,
     last_lifecycle: i32,
     last_cutout: (i32, i32, i32, i32),
 }
 
 impl AndroidAppShell {
-    fn drain_platform_signals(&mut self) {
+    fn drain_pending_files(&mut self) {
         if PENDING_OPEN_DIRTY.swap(false, Ordering::AcqRel)
             && let Some(path) = take_signal_file(&self.imports_dir.join(".pending_open"))
         {
@@ -369,10 +590,21 @@ impl AndroidAppShell {
             log::info!("effectcraft-android: SAF destination selected: {uri}");
             self.app.ui.status = format!("Save destination selected: {uri}");
         }
+    }
+
+    fn drain_platform_signals(&mut self) {
+        self.drain_pending_files();
 
         let trim = TRIM_MEMORY_LEVEL.swap(0, Ordering::AcqRel);
-        if trim >= TRIM_MEMORY_RUNNING_LOW {
-            let what = if trim >= TRIM_MEMORY_RUNNING_CRITICAL { "all" } else { "memory" };
+        // Ignore TRIM_MEMORY_UI_HIDDEN (20) and TRIM_MEMORY_BACKGROUND (40) sent on normal app switches.
+        let purge_what = if trim == TRIM_MEMORY_RUNNING_CRITICAL || trim >= TRIM_MEMORY_COMPLETE {
+            Some("all")
+        } else if trim == TRIM_MEMORY_RUNNING_LOW || trim == TRIM_MEMORY_MODERATE {
+            Some("memory")
+        } else {
+            None
+        };
+        if let Some(what) = purge_what {
             log::warn!("effectcraft-android: onTrimMemory({trim}) -> edit.purge({what})");
             if let Err(e) = self.app.session.execute("edit.purge", json!({"what": what})) {
                 log::warn!("effectcraft-android: purge failed: {e}");
@@ -408,6 +640,10 @@ impl AndroidAppShell {
 }
 
 impl eframe::App for AndroidAppShell {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.app.raw_input_hook(ctx, raw_input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_platform_signals();
         self.app.tick(ctx, frame);
@@ -435,9 +671,14 @@ impl eframe::App for AndroidAppShell {
             self.drawn = true;
             log::info!("effectcraft-android: first frame drawn");
         }
+        if let Some(left) = self.launch.frame_drawn() {
+            ui.ctx().request_repaint_after(left);
+        }
     }
 
     fn on_exit(&mut self) {
+        self.launch.exited();
+        self.app.on_exit();
         log::info!("effectcraft-android: exiting cleanly");
     }
 }

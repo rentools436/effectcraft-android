@@ -42,6 +42,13 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static FILTER: OnceLock<Vec<(Option<String>, LevelFilter)>> = OnceLock::new();
 static STATE: Mutex<State> = Mutex::new(State { file: None, recent: VecDeque::new() });
 static SESSION: Mutex<Sink> = Mutex::new(Sink::new(MAX_FILE_BYTES));
+static EXTRA_SINK: OnceLock<fn(log::Level, &str, &str)> = OnceLock::new();
+
+/// Register an optional platform sink (e.g. Android logcat) called for each
+/// record that passes the configured log filter.
+pub fn set_extra_sink(sink: fn(log::Level, &str, &str)) {
+    let _ = EXTRA_SINK.set(sink);
+}
 
 struct State {
     file: Option<PathBuf>,
@@ -60,10 +67,14 @@ impl log::Log for Logger {
         if !self.enabled(r.metadata()) {
             return;
         }
-        let line = format_line(&timestamp(unix_millis()), r.level(), &thread_name(), r.target(), &r.args().to_string());
+        let msg = r.args().to_string();
+        let line = format_line(&timestamp(unix_millis()), r.level(), &thread_name(), r.target(), &msg);
         if shown(r.metadata()) {
             let _ = writeln!(std::io::stderr(), "{line}");
             SESSION.lock().unwrap_or_else(PoisonError::into_inner).write(&format!("{line}\n"));
+            if let Some(sink) = EXTRA_SINK.get() {
+                sink(r.level(), r.target(), &msg);
+            }
         }
         let Ok(mut st) = STATE.lock() else { return };
         if r.level() <= log::Level::Warn {
@@ -507,5 +518,73 @@ mod tests {
         assert_eq!(line("a\r\nb\r\n"), line("a\nb"));
         // A lone one, even at the end, is still escaped.
         assert!(line("cache\r").ends_with("cache\\r"));
+    }
+
+    #[test]
+    fn extra_sink_receives_only_records_that_pass_the_filter() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static SEEN: RefCell<Vec<(log::Level, String, String)>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn record_sink(level: log::Level, target: &str, msg: &str) {
+            let _ = SEEN.try_with(|seen| {
+                if let Ok(mut seen) = seen.try_borrow_mut() {
+                    seen.push((level, target.to_owned(), msg.to_owned()));
+                }
+            });
+        }
+
+        set_extra_sink(record_sink);
+        install();
+
+        SEEN.with(|seen| seen.borrow_mut().clear());
+
+        let logger = Logger;
+        let ec_info = log::Record::builder()
+            .args(format_args!("engine startup"))
+            .level(log::Level::Info)
+            .target("effectcraft_engine::test")
+            .build();
+        let ec_debug = log::Record::builder()
+            .args(format_args!("engine debug noise"))
+            .level(log::Level::Debug)
+            .target("effectcraft_engine::test")
+            .build();
+        let other_info = log::Record::builder()
+            .args(format_args!("noisy third party info"))
+            .level(log::Level::Info)
+            .target("wgpu_core::test")
+            .build();
+        let other_warn = log::Record::builder()
+            .args(format_args!("third party warning"))
+            .level(log::Level::Warn)
+            .target("wgpu_core::test")
+            .build();
+
+        log::Log::log(&logger, &ec_info);
+        log::Log::log(&logger, &ec_debug);
+        log::Log::log(&logger, &other_info);
+        log::Log::log(&logger, &other_warn);
+
+        let recorded = SEEN.with(|seen| seen.borrow().clone());
+        let expected_ec = (log::Level::Info, "effectcraft_engine::test".to_owned(), "engine startup".to_owned());
+        let unexpected_ec_debug = (log::Level::Debug, "effectcraft_engine::test".to_owned(), "engine debug noise".to_owned());
+        let unexpected_other = (log::Level::Info, "wgpu_core::test".to_owned(), "noisy third party info".to_owned());
+        let expected_warn = (log::Level::Warn, "wgpu_core::test".to_owned(), "third party warning".to_owned());
+
+        if shown(ec_info.metadata()) {
+            assert!(recorded.contains(&expected_ec));
+        }
+        if !shown(ec_debug.metadata()) {
+            assert!(!recorded.contains(&unexpected_ec_debug));
+        }
+        if !shown(other_info.metadata()) {
+            assert!(!recorded.contains(&unexpected_other));
+        }
+        if shown(other_warn.metadata()) {
+            assert!(recorded.contains(&expected_warn));
+        }
     }
 }

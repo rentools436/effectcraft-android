@@ -92,8 +92,8 @@ API_LEVEL=28
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 CORE_VERSION="${VERSION%%[-+]*}"
 IFS='.' read -r V_MAJ V_MIN V_PAT <<< "${CORE_VERSION:-0.27.1}"
-BUILD_NUM="${ANDROID_BUILD_NUMBER:-1}"
-VERSION_CODE="${ANDROID_VERSION_CODE:-$(( ${V_MAJ:-0} * 10000000 + ${V_MIN:-0} * 100000 + ${V_PAT:-0} * 1000 + ${BUILD_NUM:-1} ))}"
+BUILD_NUM="${ANDROID_BUILD_NUMBER:-2}"
+VERSION_CODE="${ANDROID_VERSION_CODE:-$(( ${V_MAJ:-0} * 10000000 + ${V_MIN:-0} * 100000 + ${V_PAT:-0} * 1000 + ${BUILD_NUM:-2} ))}"
 echo "==> EffectCraft Android version: $VERSION (versionCode=$VERSION_CODE)"
 
 OUT="$ROOT/target/android"
@@ -218,12 +218,12 @@ if [ "$WITH_JAVA" -eq 1 ]; then
 fi
 
 if command -v zip >/dev/null 2>&1; then
-    (cd "$STAGE/apk" && zip -q -r "$STAGE/unaligned.apk" "${ZIP_ENTRIES[@]}")
+    (cd "$STAGE/apk" && zip -0 -q -r "$STAGE/unaligned.apk" "${ZIP_ENTRIES[@]}")
 else
     python3 - "$STAGE/unaligned.apk" "$STAGE/apk" "${ZIP_ENTRIES[@]}" <<'PY'
 import os, sys, zipfile
 apk_path, root, targets = sys.argv[1], sys.argv[2], sys.argv[3:]
-with zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_DEFLATED) as zf:
+with zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_STORED) as zf:
     for item in targets:
         full_item = os.path.join(root, item)
         if os.path.isfile(full_item):
@@ -269,4 +269,53 @@ FINAL_APK="$OUT/effectcraft-${VERSION}-${OUT_SUFFIX}.apk"
     "$ALIGNED_APK"
 
 "$BUILD_TOOLS/apksigner" verify "$FINAL_APK"
+"$BUILD_TOOLS/zipalign" -c -P 16 4 "$FINAL_APK"
+
+python3 - "$FINAL_APK" "$WITH_JAVA" <<'PY'
+import struct, sys, zipfile
+
+apk_path, with_java = sys.argv[1], sys.argv[2] == "1"
+so_entries = []
+has_dex = False
+
+with open(apk_path, "rb") as f, zipfile.ZipFile(f, "r") as zf:
+    for info in zf.infolist():
+        name = info.filename
+        is_so = name.startswith("lib/") and name.endswith(".so")
+        is_dex = name == "classes.dex"
+        if not (is_so or (with_java and is_dex)):
+            continue
+        if is_so:
+            so_entries.append(name)
+        if is_dex:
+            has_dex = True
+
+        f.seek(info.header_offset)
+        lh = f.read(30)
+        if len(lh) != 30:
+            raise SystemExit(f"truncated local header for {name}")
+        sig, _ver, _flag, method, _mtime, _mdate, _crc, _csize, _usize, fn_len, ex_len = struct.unpack(
+            "<IHHHHHIIIHH", lh
+        )
+        if sig != 0x04034B50:
+            raise SystemExit(f"bad local header signature for {name}: {sig:#x}")
+        if info.compress_type != 0 or method != 0:
+            raise SystemExit(
+                f"{name} is compressed (cd={info.compress_type}, lh={method}); expected 0 (Stored)"
+            )
+        data_offset = info.header_offset + 30 + fn_len + ex_len
+        if is_so and (data_offset % 16384) != 0:
+            raise SystemExit(
+                f"{name} data_offset={data_offset} is not 16 KB aligned (mod 16384 = {data_offset % 16384})"
+            )
+        print(
+            f"    verified {name}: method=0 (Stored), data_offset={data_offset}, mod16k={data_offset % 16384}"
+        )
+
+if not so_entries:
+    raise SystemExit("no lib/**/*.so entries found in APK")
+if with_java and not has_dex:
+    raise SystemExit("classes.dex not found in APK (WITH_JAVA=1)")
+PY
+
 echo "==> Built signed APK: $FINAL_APK"

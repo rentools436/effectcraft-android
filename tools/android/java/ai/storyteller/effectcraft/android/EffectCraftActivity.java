@@ -9,6 +9,8 @@ import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.util.Log;
 import android.view.DisplayCutout;
@@ -26,7 +28,15 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.Locale;
+import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -43,6 +53,23 @@ public class EffectCraftActivity extends NativeActivity {
     private static final int REQ_CREATE_DOCUMENT = 42002;
     private static final long MAX_IMPORT_BYTES = 512L * 1024L * 1024L;
 
+    private static volatile boolean nativeLibLoaded = false;
+    private static final AtomicReference<WeakReference<EffectCraftActivity>> currentActivity =
+            new AtomicReference<>(new WeakReference<>(null));
+    private static volatile boolean crashHandlerInstalled = false;
+    private static volatile File fallbackLogsDir = null;
+
+    static {
+        try {
+            // Register libeffectcraft_android.so with this ClassLoader so ART resolves
+            // our native* JNI methods (NativeActivity's internal dlopen does not).
+            System.loadLibrary("effectcraft_android");
+            nativeLibLoaded = true;
+        } catch (Throwable t) {
+            Log.w(TAG, "System.loadLibrary(effectcraft_android) failed/deferred", t);
+        }
+    }
+
     private final AtomicReference<String> pendingOpenPath = new AtomicReference<>(null);
     private final AtomicReference<String> pendingSaveUri = new AtomicReference<>(null);
 
@@ -53,31 +80,230 @@ public class EffectCraftActivity extends NativeActivity {
     private static native void nativeOnLifecycle(int state);
 
     private static void safeNativePendingOpenDirty() {
-        try { nativePendingOpenDirty(); } catch (UnsatisfiedLinkError ignored) {}
+        try {
+            if (!nativeLibLoaded) return;
+            nativePendingOpenDirty();
+        } catch (UnsatisfiedLinkError ignored) {}
     }
 
     private static void safeNativePendingSaveDirty() {
-        try { nativePendingSaveDirty(); } catch (UnsatisfiedLinkError ignored) {}
+        try {
+            if (!nativeLibLoaded) return;
+            nativePendingSaveDirty();
+        } catch (UnsatisfiedLinkError ignored) {}
     }
 
     private static void safeNativeOnTrimMemory(int level) {
-        try { nativeOnTrimMemory(level); } catch (UnsatisfiedLinkError ignored) {}
+        try {
+            if (!nativeLibLoaded) return;
+            nativeOnTrimMemory(level);
+        } catch (UnsatisfiedLinkError ignored) {}
     }
 
     private static void safeNativeDisplayCutoutInsets(int top, int bottom, int left, int right) {
-        try { nativeDisplayCutoutInsets(top, bottom, left, right); } catch (UnsatisfiedLinkError ignored) {}
+        try {
+            if (!nativeLibLoaded) return;
+            nativeDisplayCutoutInsets(top, bottom, left, right);
+        } catch (UnsatisfiedLinkError ignored) {}
     }
 
     private static void safeNativeOnLifecycle(int state) {
-        try { nativeOnLifecycle(state); } catch (UnsatisfiedLinkError ignored) {}
+        try {
+            if (!nativeLibLoaded) return;
+            nativeOnLifecycle(state);
+        } catch (UnsatisfiedLinkError ignored) {}
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        currentActivity.set(new WeakReference<>(this));
+        try {
+            File ext = getExternalFilesDir("Logs");
+            fallbackLogsDir = (ext != null) ? ext : new File(getFilesDir(), "logs");
+        } catch (Throwable t) {
+            try {
+                File files = getFilesDir();
+                if (files != null) {
+                    fallbackLogsDir = new File(files, "logs");
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        installUncaughtExceptionHandler();
+        try {
+            handleIncomingIntent(getIntent());
+        } catch (Throwable t) {
+            Log.w(TAG, "handleIncomingIntent failed", t);
+        }
         super.onCreate(savedInstanceState);
-        configureWindow();
-        installCutoutListener();
-        handleIncomingIntent(getIntent());
+        try {
+            configureWindow();
+        } catch (Throwable t) {
+            Log.w(TAG, "configureWindow failed", t);
+        }
+        try {
+            installCutoutListener();
+        } catch (Throwable t) {
+            Log.w(TAG, "installCutoutListener failed", t);
+        }
+    }
+
+    private static synchronized void installUncaughtExceptionHandler() {
+        if (crashHandlerInstalled) {
+            return;
+        }
+        final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        final Thread.UncaughtExceptionHandler handler = new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread thread, Throwable throwable) {
+                try {
+                    String threadName = (thread != null) ? thread.getName() : "unknown";
+                    String report = formatCrashReport(threadName, throwable);
+                    Log.e(TAG, "Uncaught exception on thread " + threadName + "\n" + report, throwable);
+                    writeCrashLog(report);
+                    EffectCraftActivity act = currentActivity.get().get();
+                    if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                        final String summary = (throwable != null && throwable.getMessage() != null)
+                                ? throwable.getClass().getSimpleName() + ": " + throwable.getMessage()
+                                : String.valueOf(throwable);
+                        try {
+                            new Handler(Looper.getMainLooper()).post(() -> {
+                                try {
+                                    if (!act.isFinishing() && !act.isDestroyed()) {
+                                        new AlertDialog.Builder(act)
+                                                .setTitle("EffectCraft Crashed")
+                                                .setMessage(summary + "\n\nCrash log saved to crash-java.log")
+                                                .setPositiveButton(android.R.string.ok, null)
+                                                .show();
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            });
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                } catch (Throwable secondary) {
+                    try {
+                        Log.e(TAG, "Crash handler failed", secondary);
+                    } catch (Throwable ignored) {
+                    }
+                } finally {
+                    if (previous != null && previous != this) {
+                        previous.uncaughtException(thread, throwable);
+                    }
+                }
+            }
+        };
+        Thread.setDefaultUncaughtExceptionHandler(handler);
+        crashHandlerInstalled = true;
+    }
+
+    private static File resolveLogsDir() {
+        EffectCraftActivity act = currentActivity.get().get();
+        if (act != null) {
+            try {
+                File ext = act.getExternalFilesDir("Logs");
+                if (ext != null) {
+                    return ext;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        File fallback = fallbackLogsDir;
+        if (fallback != null) {
+            return fallback;
+        }
+        if (act != null) {
+            try {
+                File files = act.getFilesDir();
+                if (files != null) {
+                    return new File(files, "logs");
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static String formatCrashReport(String threadName, Throwable throwable) {
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+        fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+        String timestamp = fmt.format(new Date());
+
+        StringWriter sw = new StringWriter();
+        PrintWriter pw = new PrintWriter(sw);
+        if (throwable != null) {
+            throwable.printStackTrace(pw);
+        } else {
+            pw.println("<null throwable>");
+        }
+        pw.flush();
+
+        StringBuilder sb = new StringBuilder(1024);
+        sb.append("timestamp=").append(timestamp).append('\n');
+        sb.append("device=").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
+        sb.append("sdk_int=").append(Build.VERSION.SDK_INT).append('\n');
+        sb.append("abis=").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
+        sb.append("thread=").append(threadName).append('\n');
+        sb.append("stack_trace:\n").append(sw.toString());
+        return sb.toString();
+    }
+
+    private static void writeCrashLog(String report) {
+        byte[] bytes = report.getBytes(StandardCharsets.UTF_8);
+        File logsDir = resolveLogsDir();
+        if (writeCrashLogToDir(logsDir, bytes)) {
+            return;
+        }
+        EffectCraftActivity act = currentActivity.get().get();
+        if (act != null) {
+            try {
+                File files = act.getFilesDir();
+                if (files != null) {
+                    writeCrashLogToDir(new File(files, "logs"), bytes);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean writeCrashLogToDir(File dir, byte[] bytes) {
+        if (dir == null) {
+            return false;
+        }
+        try {
+            if (!dir.exists() && !dir.mkdirs()) {
+                return false;
+            }
+            File crashFile = new File(dir, "crash-java.log");
+            try (OutputStream out = new FileOutputStream(crashFile, false)) {
+                out.write(bytes);
+                out.flush();
+            }
+            return true;
+        } catch (Throwable t) {
+            try {
+                Log.e(TAG, "Failed to write crash-java.log in " + dir, t);
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        WeakReference<EffectCraftActivity> ref = currentActivity.get();
+        if (ref != null && ref.get() == this) {
+            currentActivity.compareAndSet(ref, new WeakReference<>(null));
+        }
+        // winit 0.30 ignores Android's MainEvent::Destroy, so calling
+        // NativeActivity's super.onDestroy() deadlocks the UI thread forever in
+        // android-activity's notify_destroyed() waiting for android_main to
+        // stop. All config changes are declared in AndroidManifest.xml, so
+        // onDestroy only runs on real Activity teardown — terminate the process
+        // cleanly so the next launch always starts fresh.
+        android.os.Process.killProcess(android.os.Process.myPid());
+        System.exit(0);
     }
 
     @Override
@@ -96,92 +322,121 @@ public class EffectCraftActivity extends NativeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleIncomingIntent(intent);
+        try {
+            handleIncomingIntent(intent);
+        } catch (Throwable t) {
+            Log.w(TAG, "handleIncomingIntent failed in onNewIntent", t);
+        }
     }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
-            applyImmersiveMode();
+            try {
+                applyImmersiveMode();
+            } catch (Throwable t) {
+                Log.w(TAG, "applyImmersiveMode failed in onWindowFocusChanged", t);
+            }
         }
     }
 
     @Override
+    @SuppressWarnings("deprecation")
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
+        // Ignore TRIM_MEMORY_UI_HIDDEN (20) and TRIM_MEMORY_BACKGROUND (40), which
+        // fire on every normal app switch even when plenty of RAM is free.
+        if (level == TRIM_MEMORY_UI_HIDDEN || level == TRIM_MEMORY_BACKGROUND) {
+            return;
+        }
         Log.w(TAG, "onTrimMemory level=" + level);
         safeNativeOnTrimMemory(level);
     }
 
     private void installCutoutListener() {
-        Window window = getWindow();
-        if (window == null || window.getDecorView() == null) {
-            return;
-        }
-        window.getDecorView().setOnApplyWindowInsetsListener((view, insets) -> {
-            int top = 0, bottom = 0, left = 0, right = 0;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                Insets cutout = insets.getInsets(WindowInsets.Type.displayCutout());
-                top = cutout.top;
-                bottom = cutout.bottom;
-                left = cutout.left;
-                right = cutout.right;
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                DisplayCutout dc = insets.getDisplayCutout();
-                if (dc != null) {
-                    top = dc.getSafeInsetTop();
-                    bottom = dc.getSafeInsetBottom();
-                    left = dc.getSafeInsetLeft();
-                    right = dc.getSafeInsetRight();
-                }
+        try {
+            Window window = getWindow();
+            if (window == null || window.getDecorView() == null) {
+                return;
             }
-            safeNativeDisplayCutoutInsets(top, bottom, left, right);
-            return view.onApplyWindowInsets(insets);
-        });
+            window.getDecorView().setOnApplyWindowInsetsListener((view, insets) -> {
+                try {
+                    int top = 0, bottom = 0, left = 0, right = 0;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        Insets cutout = insets.getInsets(WindowInsets.Type.displayCutout());
+                        top = cutout.top;
+                        bottom = cutout.bottom;
+                        left = cutout.left;
+                        right = cutout.right;
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        DisplayCutout dc = insets.getDisplayCutout();
+                        if (dc != null) {
+                            top = dc.getSafeInsetTop();
+                            bottom = dc.getSafeInsetBottom();
+                            left = dc.getSafeInsetLeft();
+                            right = dc.getSafeInsetRight();
+                        }
+                    }
+                    safeNativeDisplayCutoutInsets(top, bottom, left, right);
+                } catch (Throwable t) {
+                    Log.w(TAG, "onApplyWindowInsets cutout handling failed", t);
+                }
+                return view.onApplyWindowInsets(insets);
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "installCutoutListener failed", t);
+        }
     }
 
     private void configureWindow() {
-        Window window = getWindow();
-        if (window == null) {
-            return;
+        try {
+            Window window = getWindow();
+            if (window == null) {
+                return;
+            }
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                WindowManager.LayoutParams attrs = window.getAttributes();
+                attrs.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                window.setAttributes(attrs);
+            }
+            applyImmersiveMode();
+        } catch (Throwable t) {
+            Log.w(TAG, "configureWindow failed", t);
         }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            WindowManager.LayoutParams attrs = window.getAttributes();
-            attrs.layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-            window.setAttributes(attrs);
-        }
-        applyImmersiveMode();
     }
 
+    @SuppressWarnings("deprecation")
     private void applyImmersiveMode() {
-        Window window = getWindow();
-        if (window == null) {
-            return;
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.setDecorFitsSystemWindows(false);
-            WindowInsetsController controller = window.getInsetsController();
-            if (controller != null) {
-                controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
-                controller.setSystemBarsBehavior(
-                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        try {
+            Window window = getWindow();
+            if (window == null) {
+                return;
             }
-        } else {
-            @SuppressWarnings("deprecation")
-            int flags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    | View.SYSTEM_UI_FLAG_FULLSCREEN;
-            @SuppressWarnings("deprecation")
-            View decor = window.getDecorView();
-            if (decor != null) {
-                decor.setSystemUiVisibility(flags);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.setDecorFitsSystemWindows(false);
+                WindowInsetsController controller = window.getInsetsController();
+                if (controller != null) {
+                    controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                    controller.setSystemBarsBehavior(
+                            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                }
+            } else {
+                int flags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN;
+                View decor = window.getDecorView();
+                if (decor != null) {
+                    decor.setSystemUiVisibility(flags);
+                }
             }
+        } catch (Throwable t) {
+            Log.w(TAG, "applyImmersiveMode failed", t);
         }
     }
 
