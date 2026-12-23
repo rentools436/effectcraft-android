@@ -804,6 +804,8 @@ pub struct UiState {
     pub timeline: TimelineState,
     pub theme: crate::theme::ThemeKind,
     pub show_menu_bar: bool,
+    #[serde(default = "default_show_tools_bar")]
+    pub show_tools_bar: bool,
     pub status: String,
     /// The layer number being typed on the numeric keypad and when its last digit came
     /// (`menus::invoke`, [`LAYER_NUMBER_WINDOW`]).
@@ -918,6 +920,10 @@ pub struct UiState {
     pub scopes: crate::panels::scopes_panel::ScopesState,
 }
 
+fn default_show_tools_bar() -> bool {
+    true
+}
+
 impl Default for UiState {
     fn default() -> Self {
         UiState {
@@ -939,6 +945,7 @@ impl Default for UiState {
             timeline: TimelineState::default(),
             theme: Default::default(),
             show_menu_bar: true,
+            show_tools_bar: true,
             status: String::new(),
             layer_number: None,
             effects_search: String::new(),

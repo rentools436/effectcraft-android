@@ -525,8 +525,10 @@ fn run_android(
             }
 
             app.ui.start_screen = true;
-            // Start with the desktop menu bar collapsed on phones (1-tap `☰ Menu` restores all items).
+            // Collapse both desktop bars on phones so Comp 1 preview gets maximum room immediately.
+            // Both remain 1 tap away inside the `Tools ▾` and `View ▾` containers.
             app.ui.show_menu_bar = false;
+            app.ui.show_tools_bar = false;
             touch_shell::apply_mobile_spacing(&cc.egui_ctx);
             if let Some(note) = launch.notice.take()
                 && app.ui.status.is_empty()
@@ -695,11 +697,11 @@ impl eframe::App for AndroidAppShell {
         let (top, bottom, left, right) = self.last_cutout;
         let mut render_shell = |ui: &mut egui::Ui, shell: &mut AndroidAppShell| {
             let full = ui.max_rect();
-            let drawer_open = shell.touch_shell.drawer != touch_shell::DrawerTab::None;
-            let (app_rect, drawer_rect, bar_rect) = touch_shell::split_rects(full, drawer_open);
+            let open = shell.touch_shell.open != touch_shell::Container::None;
+            let (app_rect, container_rect, bar_rect) = touch_shell::split_rects(full, open);
             let viewer_region = egui::Rect::from_min_max(
                 app_rect.min,
-                egui::pos2(app_rect.max.x, app_rect.min.y + app_rect.height() * 0.60),
+                egui::pos2(app_rect.max.x, app_rect.min.y + app_rect.height() * 0.62),
             );
             touch_shell::handle_pinch_zoom(ui.ctx(), &mut shell.app, viewer_region);
 
@@ -707,8 +709,8 @@ impl eframe::App for AndroidAppShell {
             app_ui.shrink_clip_rect(app_rect);
             shell.app.ui(&mut app_ui, frame);
 
-            if let Some(dr) = drawer_rect {
-                touch_shell::draw_drawer(ui, dr, &mut shell.app, &mut shell.touch_shell);
+            if let Some(cr) = container_rect {
+                touch_shell::draw_container(ui, cr, &shell.imports_dir, &mut shell.app, &mut shell.touch_shell);
             }
             touch_shell::draw_bottom_bar(ui, bar_rect, &shell.imports_dir, &mut shell.app, &mut shell.touch_shell);
         };

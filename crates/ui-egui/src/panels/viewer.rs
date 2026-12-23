@@ -339,7 +339,7 @@ fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw
     // Navigator bar (open comps as breadcrumbs). After Effects shows a single breadcrumb row:
     // when the Composition Navigator (nested comp flow) is above the viewer, this row is left
     // out.
-    let nav_h = if super::precomp::has_flow(app) { 0.0 } else { 24.0 };
+    let nav_h = if super::precomp::has_flow(app) || (cfg!(target_os = "android") && !app.ui.show_tools_bar) { 0.0 } else { 24.0 };
     let nav = Rect::from_min_size(rect.min, vec2(rect.width(), nav_h));
     p.rect_filled(nav, 0.0, t.panel_bg);
     let open = if nav_h > 0.0 { app.session.state.open_comps.clone() } else { vec![] };

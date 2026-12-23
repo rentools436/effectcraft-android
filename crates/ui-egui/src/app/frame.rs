@@ -667,10 +667,15 @@ impl EffectcraftApp {
             menus::menu_bar(self, &mut child);
             top = mb.max.y;
         }
-        let header_h = 40.0;
-        let header = egui::Rect::from_min_size(egui::pos2(full.min.x, top), egui::vec2(full.width(), header_h));
-        header::show(self, ui, header);
-        let body = egui::Rect::from_min_max(egui::pos2(full.min.x + 4.0, header.max.y + 2.0), egui::pos2(full.max.x - 4.0, full.max.y - 4.0));
+        let body_top = if self.ui.show_tools_bar {
+            let header_h = 40.0;
+            let header = egui::Rect::from_min_size(egui::pos2(full.min.x, top), egui::vec2(full.width(), header_h));
+            header::show(self, ui, header);
+            header.max.y + 2.0
+        } else {
+            top
+        };
+        let body = egui::Rect::from_min_max(egui::pos2(full.min.x + 4.0, body_top), egui::pos2(full.max.x - 4.0, full.max.y - 4.0));
         crate::color_picker::note_dialog(&ctx, self.dialog);
         // After the shortcuts, menus and header, which can replace the project (New, Open).
         self.ui.timeline.scope_links(self.session.script_ui.project_epoch);

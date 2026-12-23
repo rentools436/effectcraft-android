@@ -2293,7 +2293,13 @@ fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp
     // or the scroll bar above the footer); the name column keeps its minimum width.
     let natural_w = vis.natural();
     let left_w = outline_splitter(app, ui, rect, natural_w);
-    let header_h = if left_w < 460.0 { 72.0 } else { 48.0 };
+    let header_h = if cfg!(target_os = "android") && left_w < 460.0 {
+        40.0
+    } else if left_w < 460.0 {
+        72.0
+    } else {
+        48.0
+    };
     let content_w = natural_w.max(left_w);
     let probe = cols(0.0, content_w, vis);
     let value_sig = [probe.value_x, probe.parent, content_w];

@@ -12,6 +12,9 @@ on:
       - "crates/text/src/font_dirs.rs"
       - "crates/ui-egui/Cargo.toml"
       - "crates/ui-egui/src/dock.rs"
+      - "crates/ui-egui/src/state.rs"
+      - "crates/ui-egui/src/app/frame.rs"
+      - "crates/ui-egui/src/panels/viewer.rs"
       - "crates/ui-egui/src/panels/timeline.rs"
       - "apps/effectcraft/src/launch_guard.rs"
       - ".github/workflows/android-apk.yml"
@@ -22,7 +25,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       ANDROID_API_LEVEL: 35
-      ANDROID_BUILD_NUMBER: "3"
+      ANDROID_BUILD_NUMBER: "4"
     steps:
       - uses: actions/checkout@v4
 
