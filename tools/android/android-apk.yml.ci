@@ -1,0 +1,58 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["android-port", "main"]
+    paths:
+      - "apps/effectcraft-android/**"
+      - "tools/android/**"
+      - "crates/engine/src/system/sysinfo.rs"
+      - "crates/text/src/font_dirs.rs"
+      - "crates/ui-egui/src/dock.rs"
+      - ".github/workflows/android-apk.yml"
+
+jobs:
+  build-android-arm64:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      ANDROID_API_LEVEL: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.95+ and Android target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95"
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64-release
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK 35 and NDK 27
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      - name: Build signed arm64-v8a APK
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+        run: |
+          chmod +x tools/android/build-apk.sh
+          ./tools/android/build-apk.sh --arm64 --unlocked
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: effectcraft-android-arm64-v8a
+          path: target/android/effectcraft-*-arm64-v8a.apk
+          retention-days: 14
