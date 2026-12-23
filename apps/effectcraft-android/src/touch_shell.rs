@@ -255,22 +255,23 @@ pub fn draw_bottom_bar(
                     request_gallery_picker(imports_dir, state, app);
                 }
 
+                let open = state.open;
                 let label = |name: &str, c: Container| {
-                    if state.open == c { format!("{name} ▴") } else { format!("{name} ▾") }
+                    if open == c { format!("{name} ▴") } else { format!("{name} ▾") }
                 };
-                if pill_button(ui, &label("Tools", Container::Tools), state.open == Container::Tools).clicked() {
+                if pill_button(ui, &label("Tools", Container::Tools), open == Container::Tools).clicked() {
                     state.toggle(Container::Tools);
                 }
-                if pill_button(ui, &label("Edit", Container::Edit), state.open == Container::Edit).clicked() {
+                if pill_button(ui, &label("Edit", Container::Edit), open == Container::Edit).clicked() {
                     state.toggle(Container::Edit);
                 }
-                if pill_button(ui, &label("View", Container::View), state.open == Container::View).clicked() {
+                if pill_button(ui, &label("View", Container::View), open == Container::View).clicked() {
                     state.toggle(Container::View);
                 }
-                if pill_button(ui, &label("Presets", Container::Presets), state.open == Container::Presets).clicked() {
+                if pill_button(ui, &label("Presets", Container::Presets), open == Container::Presets).clicked() {
                     state.toggle(Container::Presets);
                 }
-                if pill_button(ui, &label("Lottie", Container::Media), state.open == Container::Media).clicked() {
+                if pill_button(ui, &label("Lottie", Container::Media), open == Container::Media).clicked() {
                     state.toggle(Container::Media);
                 }
                 if pill_button(ui, "⤢ Focus", state.focus_mode).clicked() {
