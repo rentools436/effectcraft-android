@@ -9,6 +9,7 @@ on:
       - "tools/android/**"
       - "crates/engine/src/system/sysinfo.rs"
       - "crates/text/src/font_dirs.rs"
+      - "crates/ui-egui/Cargo.toml"
       - "crates/ui-egui/src/dock.rs"
       - ".github/workflows/android-apk.yml"
 
