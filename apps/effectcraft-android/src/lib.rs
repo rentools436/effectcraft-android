@@ -693,7 +693,7 @@ impl eframe::App for AndroidAppShell {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ppp = ui.ctx().pixels_per_point().max(1.0);
         let (top, bottom, left, right) = self.last_cutout;
-        let render_shell = |ui: &mut egui::Ui, shell: &mut AndroidAppShell| {
+        let mut render_shell = |ui: &mut egui::Ui, shell: &mut AndroidAppShell| {
             let full = ui.max_rect();
             let drawer_open = shell.touch_shell.drawer != touch_shell::DrawerTab::None;
             let (app_rect, drawer_rect, bar_rect) = touch_shell::split_rects(full, drawer_open);
