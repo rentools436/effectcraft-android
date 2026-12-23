@@ -35,7 +35,12 @@ effectcraft-engine = { workspace = true }
 effectcraft-host = { workspace = true }
 effectcraft-ui-egui = { workspace = true }
 log = { workspace = true }
+# Additive open-source mobile layers strictly on top of EffectCraft core:
+# - `rhai`: pure-Rust macro/preset engine powering 1-tap mobile presets via `Session::execute`.
+# - `velato` (no default `vello` feature): panic-guarded Lottie pre-flight validator with zero extra `wgpu`.
+rhai = { version = "1.27", default-features = false, features = ["std"] }
 serde_json = { workspace = true }
+velato = { version = "0.13", default-features = false }
 winit = { version = "0.30", default-features = false }
 
 [dev-dependencies]

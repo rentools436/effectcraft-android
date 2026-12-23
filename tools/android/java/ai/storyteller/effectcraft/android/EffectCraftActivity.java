@@ -1,9 +1,12 @@
 package ai.storyteller.effectcraft.android;
 
+import android.Manifest;
 import android.app.AlertDialog;
 import android.app.NativeActivity;
+import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Insets;
 import android.net.Uri;
@@ -33,8 +36,10 @@ import java.io.StringWriter;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicReference;
@@ -51,7 +56,30 @@ public class EffectCraftActivity extends NativeActivity {
     private static final String TAG = "EffectCraftActivity";
     private static final int REQ_OPEN_DOCUMENT = 42001;
     private static final int REQ_CREATE_DOCUMENT = 42002;
+    private static final int REQ_MEDIA_PERMISSIONS = 42003;
     private static final long MAX_IMPORT_BYTES = 512L * 1024L * 1024L;
+    private static final long PICK_POLL_INTERVAL_MS = 250L;
+
+    private final Handler pickPollHandler = new Handler(Looper.getMainLooper());
+    private final Runnable pickPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            try {
+                File req = new File(new File(getFilesDir(), "imports"), ".request_pick_media");
+                if (req.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    req.delete();
+                    openGalleryPicker();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "pick media poll failed", t);
+            }
+            pickPollHandler.postDelayed(this, PICK_POLL_INTERVAL_MS);
+        }
+    };
 
     private static volatile boolean nativeLibLoaded = false;
     private static final AtomicReference<WeakReference<EffectCraftActivity>> currentActivity =
@@ -145,6 +173,11 @@ public class EffectCraftActivity extends NativeActivity {
             installCutoutListener();
         } catch (Throwable t) {
             Log.w(TAG, "installCutoutListener failed", t);
+        }
+        try {
+            requestGalleryPermissionsIfNeeded();
+        } catch (Throwable t) {
+            Log.w(TAG, "requestGalleryPermissionsIfNeeded failed", t);
         }
     }
 
@@ -310,10 +343,13 @@ public class EffectCraftActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         safeNativeOnLifecycle(0);
+        pickPollHandler.removeCallbacks(pickPollRunnable);
+        pickPollHandler.postDelayed(pickPollRunnable, PICK_POLL_INTERVAL_MS);
     }
 
     @Override
     protected void onPause() {
+        pickPollHandler.removeCallbacks(pickPollRunnable);
         safeNativeOnLifecycle(1);
         super.onPause();
     }
@@ -440,22 +476,125 @@ public class EffectCraftActivity extends NativeActivity {
         }
     }
 
+    private void requestGalleryPermissionsIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return;
+        }
+        List<String> needed = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= 34) {
+            if (checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED
+                    && checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_MEDIA_VIDEO);
+                needed.add(Manifest.permission.READ_MEDIA_IMAGES);
+                needed.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED);
+            }
+            if (checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_MEDIA_AUDIO);
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_MEDIA_VIDEO);
+            }
+            if (checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_MEDIA_IMAGES);
+            }
+            if (checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_MEDIA_AUDIO);
+            }
+        } else if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+        }
+        if (!needed.isEmpty()) {
+            requestPermissions(needed.toArray(new String[0]), REQ_MEDIA_PERMISSIONS);
+        }
+    }
+
+    private void stageUris(List<Uri> uris) {
+        if (uris == null || uris.isEmpty()) {
+            return;
+        }
+        StringBuilder paths = new StringBuilder();
+        String lastPath = null;
+        for (Uri uri : uris) {
+            if (uri == null) {
+                continue;
+            }
+            String localPath = copyUriToImports(uri);
+            if (localPath != null) {
+                if (paths.length() > 0) {
+                    paths.append('\n');
+                }
+                paths.append(localPath);
+                lastPath = localPath;
+            }
+        }
+        if (paths.length() > 0) {
+            pendingOpenPath.set(lastPath);
+            writeSignalFile(".pending_open", paths.toString());
+            safeNativePendingOpenDirty();
+            Log.i(TAG, "staged media/documents:\n" + paths);
+        }
+    }
+
     private void handleIncomingIntent(Intent intent) {
         if (intent == null) {
             return;
         }
         String action = intent.getAction();
-        Uri data = intent.getData();
-        if (!Intent.ACTION_VIEW.equals(action) || data == null) {
-            return;
+        List<Uri> uris = new ArrayList<>();
+        if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
+            uris.add(intent.getData());
+        } else if (Intent.ACTION_SEND.equals(action)) {
+            Uri stream = getParcelableExtraCompat(intent, Intent.EXTRA_STREAM);
+            if (stream != null) {
+                uris.add(stream);
+            }
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            ArrayList<Uri> list = getParcelableArrayListExtraCompat(intent, Intent.EXTRA_STREAM);
+            if (list != null) {
+                uris.addAll(list);
+            }
         }
-        String localPath = copyUriToImports(data);
-        if (localPath != null) {
-            pendingOpenPath.set(localPath);
-            writeSignalFile(".pending_open", localPath);
-            safeNativePendingOpenDirty();
-            Log.i(TAG, "staged incoming document: " + localPath);
+        stageUris(uris);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Uri getParcelableExtraCompat(Intent intent, String key) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return intent.getParcelableExtra(key, Uri.class);
         }
+        return intent.getParcelableExtra(key);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static ArrayList<Uri> getParcelableArrayListExtraCompat(Intent intent, String key) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return intent.getParcelableArrayListExtra(key, Uri.class);
+        }
+        return intent.getParcelableArrayListExtra(key);
+    }
+
+    /** Opens the multi-select system Gallery/Files picker for videos, photos, audio, and Lottie JSON. */
+    public void openGalleryPicker() {
+        runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                        "video/*",
+                        "image/*",
+                        "audio/*",
+                        "application/json",
+                        "application/octet-stream"
+                });
+                startActivityForResult(intent, REQ_OPEN_DOCUMENT);
+            } catch (Exception e) {
+                Log.e(TAG, "openGalleryPicker failed", e);
+                showAlert("Gallery Picker Error", e.getMessage());
+            }
+        });
     }
 
     /** Returns and clears the last file staged via ACTION_VIEW or ACTION_OPEN_DOCUMENT. */
@@ -505,19 +644,25 @@ public class EffectCraftActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+        if (resultCode != RESULT_OK || data == null) {
             return;
         }
-        Uri uri = data.getData();
         if (requestCode == REQ_OPEN_DOCUMENT) {
-            String localPath = copyUriToImports(uri);
-            if (localPath != null) {
-                pendingOpenPath.set(localPath);
-                writeSignalFile(".pending_open", localPath);
-                safeNativePendingOpenDirty();
+            List<Uri> uris = new ArrayList<>();
+            ClipData clip = data.getClipData();
+            if (clip != null && clip.getItemCount() > 0) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri u = clip.getItemAt(i).getUri();
+                    if (u != null) {
+                        uris.add(u);
+                    }
+                }
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
             }
-        } else if (requestCode == REQ_CREATE_DOCUMENT) {
-            String uriStr = uri.toString();
+            stageUris(uris);
+        } else if (requestCode == REQ_CREATE_DOCUMENT && data.getData() != null) {
+            String uriStr = data.getData().toString();
             pendingSaveUri.set(uriStr);
             writeSignalFile(".pending_save_uri", uriStr);
             safeNativePendingSaveDirty();

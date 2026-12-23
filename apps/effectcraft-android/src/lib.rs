@@ -15,6 +15,9 @@
 mod audio_out;
 #[path = "../../effectcraft/src/launch_guard.rs"]
 mod launch_guard;
+mod mobile_presets;
+mod touch_shell;
+mod velato_bridge;
 
 #[cfg(test)]
 #[allow(dead_code)]
@@ -522,6 +525,9 @@ fn run_android(
             }
 
             app.ui.start_screen = true;
+            // Start with the desktop menu bar collapsed on phones (1-tap `☰ Menu` restores all items).
+            app.ui.show_menu_bar = false;
+            touch_shell::apply_mobile_spacing(&cc.egui_ctx);
             if let Some(note) = launch.notice.take()
                 && app.ui.status.is_empty()
             {
@@ -550,6 +556,7 @@ fn run_android(
                 drawn: false,
                 last_lifecycle: 0,
                 last_cutout: (0, 0, 0, 0),
+                touch_shell: touch_shell::TouchShellState::default(),
             }))
         }),
     )
@@ -562,24 +569,56 @@ struct AndroidAppShell {
     drawn: bool,
     last_lifecycle: i32,
     last_cutout: (i32, i32, i32, i32),
+    touch_shell: touch_shell::TouchShellState,
 }
 
 impl AndroidAppShell {
     fn drain_pending_files(&mut self) {
         if PENDING_OPEN_DIRTY.swap(false, Ordering::AcqRel)
-            && let Some(path) = take_signal_file(&self.imports_dir.join(".pending_open"))
+            && let Some(raw) = take_signal_file(&self.imports_dir.join(".pending_open"))
         {
-            let lower = path.to_ascii_lowercase();
-            let res = if lower.ends_with(".ecproj") {
-                self.app.session.execute("file.open", json!({"path": path}))
-            } else {
-                self.app.session.execute("file.import", json!({"paths": [path]}))
-            };
-            match res {
-                Ok(_) => log::info!("effectcraft-android: opened/imported staged file: {path}"),
-                Err(e) => {
-                    log::warn!("effectcraft-android: failed to open/import {path}: {e}");
-                    self.app.ui.status = e.to_string();
+            let mut media_paths = Vec::new();
+            for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                let lower = line.to_ascii_lowercase();
+                if lower.ends_with(".ecproj") {
+                    match self.app.session.execute("file.open", json!({"path": line})) {
+                        Ok(_) => log::info!("effectcraft-android: opened project: {line}"),
+                        Err(e) => {
+                            log::warn!("effectcraft-android: failed to open {line}: {e}");
+                            self.app.ui.status = e.to_string();
+                        }
+                    }
+                    continue;
+                }
+                if lower.ends_with(".json") {
+                    match velato_bridge::validate_lottie_file(Path::new(line)) {
+                        Ok(summary) => {
+                            let info = format!("Velato validated Lottie • {}", summary.format_short());
+                            log::info!("effectcraft-android: {info}");
+                            self.touch_shell.set_ok(info);
+                        }
+                        Err(err) => {
+                            log::warn!("effectcraft-android: {err}");
+                            self.touch_shell.set_err(err);
+                        }
+                    }
+                }
+                media_paths.push(line.to_owned());
+            }
+            if !media_paths.is_empty() {
+                let count = media_paths.len();
+                match self.app.session.execute("file.import", json!({"paths": media_paths})) {
+                    Ok(_) => {
+                        let msg = format!("Imported {count} item(s) into Project");
+                        log::info!("effectcraft-android: {msg}");
+                        self.touch_shell.set_ok(msg);
+                        self.app.ui.status = self.touch_shell.feedback.clone();
+                    }
+                    Err(e) => {
+                        log::warn!("effectcraft-android: failed to import media: {e}");
+                        self.touch_shell.set_err(format!("Import failed: {e}"));
+                        self.app.ui.status = self.touch_shell.feedback.clone();
+                    }
                 }
             }
         }
@@ -654,6 +693,26 @@ impl eframe::App for AndroidAppShell {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ppp = ui.ctx().pixels_per_point().max(1.0);
         let (top, bottom, left, right) = self.last_cutout;
+        let render_shell = |ui: &mut egui::Ui, shell: &mut AndroidAppShell| {
+            let full = ui.max_rect();
+            let drawer_open = shell.touch_shell.drawer != touch_shell::DrawerTab::None;
+            let (app_rect, drawer_rect, bar_rect) = touch_shell::split_rects(full, drawer_open);
+            let viewer_region = egui::Rect::from_min_max(
+                app_rect.min,
+                egui::pos2(app_rect.max.x, app_rect.min.y + app_rect.height() * 0.60),
+            );
+            touch_shell::handle_pinch_zoom(ui.ctx(), &mut shell.app, viewer_region);
+
+            let mut app_ui = ui.new_child(egui::UiBuilder::new().max_rect(app_rect));
+            app_ui.shrink_clip_rect(app_rect);
+            shell.app.ui(&mut app_ui, frame);
+
+            if let Some(dr) = drawer_rect {
+                touch_shell::draw_drawer(ui, dr, &mut shell.app, &mut shell.touch_shell);
+            }
+            touch_shell::draw_bottom_bar(ui, bar_rect, &shell.imports_dir, &mut shell.app, &mut shell.touch_shell);
+        };
+
         if top > 0 || bottom > 0 || left > 0 || right > 0 {
             let margin = egui::Margin {
                 left: (left as f32 / ppp).round().clamp(0.0, 96.0) as i8,
@@ -661,14 +720,13 @@ impl eframe::App for AndroidAppShell {
                 top: (top as f32 / ppp).round().clamp(0.0, 96.0) as i8,
                 bottom: (bottom as f32 / ppp).round().clamp(0.0, 96.0) as i8,
             };
-            egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
-                self.app.ui(ui, frame);
-            });
+            egui::Frame::NONE.inner_margin(margin).show(ui, |ui| render_shell(ui, self));
         } else {
-            self.app.ui(ui, frame);
+            render_shell(ui, self);
         }
         if !self.drawn {
             self.drawn = true;
+            touch_shell::apply_mobile_spacing(ui.ctx());
             log::info!("effectcraft-android: first frame drawn");
         }
         if let Some(left) = self.launch.frame_drawn() {

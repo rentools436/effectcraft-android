@@ -348,9 +348,9 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
             ),
             tabs(&[Timeline], 0),
         ),
-        // Mobile: full-width stacked layout for phones and portrait tablets.
+        // Mobile: full-width stacked layout tuned for phones (generous Comp 1 preview + Timeline).
         "Mobile" => vsplit(
-            Ratio(0.54),
+            Ratio(0.58),
             tabs(&[Composition, Project, EffectControls, Properties, EffectsPresets, Preview], 0),
             tabs(&[Timeline, RenderQueue, Info], 0),
         ),

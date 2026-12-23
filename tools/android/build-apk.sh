@@ -92,8 +92,8 @@ API_LEVEL=28
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 CORE_VERSION="${VERSION%%[-+]*}"
 IFS='.' read -r V_MAJ V_MIN V_PAT <<< "${CORE_VERSION:-0.27.1}"
-BUILD_NUM="${ANDROID_BUILD_NUMBER:-2}"
-VERSION_CODE="${ANDROID_VERSION_CODE:-$(( ${V_MAJ:-0} * 10000000 + ${V_MIN:-0} * 100000 + ${V_PAT:-0} * 1000 + ${BUILD_NUM:-2} ))}"
+BUILD_NUM="${ANDROID_BUILD_NUMBER:-3}"
+VERSION_CODE="${ANDROID_VERSION_CODE:-$(( ${V_MAJ:-0} * 10000000 + ${V_MIN:-0} * 100000 + ${V_PAT:-0} * 1000 + ${BUILD_NUM:-3} ))}"
 echo "==> EffectCraft Android version: $VERSION (versionCode=$VERSION_CODE)"
 
 OUT="$ROOT/target/android"

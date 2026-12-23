@@ -2180,9 +2180,18 @@ fn outline_splitter(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, natural
 
     const STEP: f32 = 20.0;
     let available = (rect.width() - GUTTER_W - 1.0).max(0.0);
-    let min = (available * 0.4).min(280.0);
-    let max = available - (available * 0.35).min(160.0);
-    let default = natural_w.clamp(420.0, (rect.width() * 0.72).max(420.0)).clamp(min, max);
+    let compact = cfg!(target_os = "android") || rect.width() < 780.0;
+    let (min, max, default) = if compact {
+        let min = (available * 0.22).min(170.0);
+        let max = (available * 0.65).max(min);
+        let default = (available * 0.32).clamp(min, max);
+        (min, max, default)
+    } else {
+        let min = (available * 0.4).min(280.0);
+        let max = available - (available * 0.35).min(160.0);
+        let default = natural_w.clamp(420.0, (rect.width() * 0.72).max(420.0)).clamp(min, max);
+        (min, max, default)
+    };
     let width = app.ui.timeline.outline_width.filter(|w| w.is_finite()).unwrap_or(default).clamp(min, max);
     if max == min || width < 24.0 {
         return width;
