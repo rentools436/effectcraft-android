@@ -53,6 +53,10 @@ pub struct TouchShellState {
     pub ctrl_addr: Option<String>,
     pub mcp_port_text: String,
     pub mcp_require_auth: bool,
+    pub mcp_provider: mcp_http::TunnelProvider,
+    pub mcp_tunnel_token: String,
+    pub mcp_public_domain: String,
+    pub mcp_subdomain: String,
     pub mcp_handle: Option<mcp_http::McpServerHandle>,
 }
 
@@ -71,6 +75,10 @@ impl TouchShellState {
             ctrl_addr,
             mcp_port_text: mcp_http::DEFAULT_MCP_PORT.to_string(),
             mcp_require_auth: true,
+            mcp_provider: mcp_http::TunnelProvider::Auto,
+            mcp_tunnel_token: String::new(),
+            mcp_public_domain: String::new(),
+            mcp_subdomain: String::new(),
             mcp_handle: None,
         }
     }
@@ -723,6 +731,12 @@ fn start_mcp_server(state: &mut TouchShellState, mode: mcp_http::McpMode) {
     let opts = mcp_http::ServerOptions {
         port,
         mode: mode.clone(),
+        tunnel: mcp_http::TunnelConfig {
+            provider: Some(state.mcp_provider),
+            tunnel_token: state.mcp_tunnel_token.trim().to_owned(),
+            public_url_override: state.mcp_public_domain.trim().to_owned(),
+            subdomain: state.mcp_subdomain.trim().to_owned(),
+        },
         token: None,
         require_auth: state.mcp_require_auth,
         native_lib_dir,
@@ -738,7 +752,9 @@ fn start_mcp_server(state: &mut TouchShellState, mode: mcp_http::McpMode) {
             let st = handle.status();
             let msg = match mode {
                 mcp_http::McpMode::Local => format!("Local MCP started: {} ({} tools)", st.local_url, st.tools_count),
-                mcp_http::McpMode::OnlineHttps => format!("Starting HTTPS tunnel over {} ({} tools)…", st.local_url, st.tools_count),
+                mcp_http::McpMode::OnlineHttps => {
+                    format!("Connecting online via {} ({} tools)…", state.mcp_provider.short_label(), st.tools_count)
+                }
             };
             state.mcp_handle = Some(handle);
             state.set_ok(msg);
@@ -751,8 +767,10 @@ fn draw_mcp_container(ui: &mut egui::Ui, state: &mut TouchShellState) {
     let st = state.mcp_handle.as_ref().map(mcp_http::McpServerHandle::status).unwrap_or_default();
 
     section_header(ui, "SERVER STATUS");
-    let badge_color = if st.public_url.is_some() {
+    let badge_color = if st.state_label.starts_with("Online HTTPS Ready") {
         Color32::from_rgb(90, 230, 145)
+    } else if st.public_url.is_some() {
+        Color32::from_rgb(255, 208, 92)
     } else if st.running {
         Color32::from_rgb(108, 178, 255)
     } else {
@@ -765,7 +783,87 @@ fn draw_mcp_container(ui: &mut egui::Ui, state: &mut TouchShellState) {
             .color(badge_color),
     );
     if let Some(err) = &st.last_error {
-        ui.label(egui::RichText::new(err).size(11.0).color(Color32::from_rgb(255, 145, 145)));
+        ui.label(egui::RichText::new(err).size(10.5).color(Color32::from_rgb(255, 145, 145)));
+    }
+
+    section_header(ui, "ONLINE TUNNEL PROVIDER (CHOOSE ANY)");
+    ui.horizontal_wrapped(|ui| {
+        for p in mcp_http::TunnelProvider::ALL {
+            if pill_button(ui, p.button_label(), state.mcp_provider == p).clicked() {
+                state.mcp_provider = p;
+            }
+        }
+    });
+    match state.mcp_provider {
+        mcp_http::TunnelProvider::Auto => {
+            ui.label(
+                egui::RichText::new("Tries Pinggy → localhost.run → Serveo → CF Quick automatically.")
+                    .size(10.0)
+                    .color(Color32::from_rgb(165, 175, 195)),
+            );
+        }
+        mcp_http::TunnelProvider::Pinggy => {
+            ui.label(
+                egui::RichText::new("Instant (3–6s), zero account, verified HTTP 200 MCP (60 min free session).")
+                    .size(10.0)
+                    .color(Color32::from_rgb(138, 224, 172)),
+            );
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Token:").size(11.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.mcp_tunnel_token)
+                        .hint_text("optional Pinggy Pro token")
+                        .desired_width(165.0),
+                );
+            });
+        }
+        mcp_http::TunnelProvider::LocalhostRun => {
+            ui.label(
+                egui::RichText::new("Instant *.lhr.life HTTPS SSH tunnel — zero signup required.")
+                    .size(10.0)
+                    .color(Color32::from_rgb(165, 175, 195)),
+            );
+        }
+        mcp_http::TunnelProvider::Serveo => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Subdomain:").size(11.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.mcp_subdomain)
+                        .hint_text("optional (blank = random)")
+                        .desired_width(150.0),
+                );
+            });
+        }
+        mcp_http::TunnelProvider::CloudflareQuick => {
+            ui.label(
+                egui::RichText::new("Free *.trycloudflare.com (upstream DNS can lag 30–60s; use Auto/Pinggy for instant URLs).")
+                    .size(10.0)
+                    .color(Color32::from_rgb(255, 208, 128)),
+            );
+        }
+        mcp_http::TunnelProvider::CloudflareNamed => {
+            ui.label(
+                egui::RichText::new("Permanent custom domain — zero quick-tunnel DNS lag.")
+                    .size(10.0)
+                    .color(Color32::from_rgb(138, 224, 172)),
+            );
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Token:").size(11.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.mcp_tunnel_token)
+                        .hint_text("Cloudflare tunnel token")
+                        .desired_width(165.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Domain:").size(11.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.mcp_public_domain)
+                        .hint_text("https://mcp.yourdomain.com")
+                        .desired_width(165.0),
+                );
+            });
+        }
     }
 
     section_header(ui, "1-CLICK START / STOP");
@@ -788,7 +886,11 @@ fn draw_mcp_container(ui: &mut egui::Ui, state: &mut TouchShellState) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Port:").size(11.5));
         ui.add(egui::TextEdit::singleline(&mut state.mcp_port_text).desired_width(68.0));
-        ui.checkbox(&mut state.mcp_require_auth, "Require Auth");
+        if ui.checkbox(&mut state.mcp_require_auth, "Require Auth").changed()
+            && let Some(h) = &state.mcp_handle
+        {
+            h.set_require_auth(state.mcp_require_auth);
+        }
     });
 
     if st.running {

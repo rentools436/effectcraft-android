@@ -27,14 +27,18 @@ fn print_help() {
          Usage:\n\
            effectcraft-mcp [--local | --online | --stdio] [--port 9877] [--bridge <port>] [--token <tok> | --no-auth]\n\n\
          Options:\n\
-           --local           Start local HTTP MCP server on http://127.0.0.1:<port>/mcp (default)\n\
-           --online          Start local server + Cloudflare HTTPS quick tunnel (auto-downloads cloudflared if missing)\n\
-           --stdio           Serve MCP JSON-RPC 2.0 over stdin/stdout\n\
-           --port <N>        Local HTTP port (default: 9877)\n\
-           --bridge <addr>   Bridge to running EffectCraft app control channel (PORT or 127.0.0.1:PORT)\n\
-           --token <tok>     Use a specific Bearer token instead of generating a random one\n\
-           --no-auth         Disable Bearer token check (use only on trusted local loopback)\n\
-           -h, --help        Show this help",
+           --local                 Start local HTTP MCP server on http://127.0.0.1:<port>/mcp (default)\n\
+           --online                Start local server + instant public HTTPS tunnel\n\
+           --provider <name>       Online provider: auto (default), pinggy, localhost-run, serveo, cf-quick, cf-named\n\
+           --tunnel-token <tok>    Optional token for Pinggy Pro or Cloudflare Named Tunnel\n\
+           --public-url <url>      Public HTTPS domain for cf-named (e.g. https://mcp.example.com)\n\
+           --subdomain <name>      Optional custom subdomain for Serveo\n\
+           --stdio                 Serve MCP JSON-RPC 2.0 over stdin/stdout\n\
+           --port <N>              Local HTTP port (default: 9877)\n\
+           --bridge <addr>         Bridge to running EffectCraft app control channel (PORT or 127.0.0.1:PORT)\n\
+           --token <tok>           Use a specific Bearer token instead of generating a random one\n\
+           --no-auth               Disable Bearer token check (use only on trusted local loopback)\n\
+           -h, --help              Show this help",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -52,6 +56,10 @@ fn build_backend(bridge: Option<&str>) -> Result<Backend, String> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mode = mcp_http::McpMode::Local;
+    let mut provider = mcp_http::TunnelProvider::Auto;
+    let mut tunnel_token = String::new();
+    let mut public_url_override = String::new();
+    let mut subdomain = String::new();
     let mut stdio = false;
     let mut port = mcp_http::DEFAULT_MCP_PORT;
     let mut bridge: Option<String> = None;
@@ -67,6 +75,45 @@ fn main() {
             }
             "--local" => mode = mcp_http::McpMode::Local,
             "--online" => mode = mcp_http::McpMode::OnlineHttps,
+            "--provider" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --provider requires auto|pinggy|localhost-run|serveo|cf-quick|cf-named");
+                    std::process::exit(2);
+                };
+                provider = match mcp_http::TunnelProvider::parse(val) {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("error: unknown provider `{val}`");
+                        std::process::exit(2);
+                    }
+                };
+                mode = mcp_http::McpMode::OnlineHttps;
+            }
+            "--tunnel-token" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --tunnel-token requires a token string");
+                    std::process::exit(2);
+                };
+                tunnel_token = val.clone();
+            }
+            "--public-url" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --public-url requires a URL");
+                    std::process::exit(2);
+                };
+                public_url_override = val.clone();
+            }
+            "--subdomain" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --subdomain requires a name");
+                    std::process::exit(2);
+                };
+                subdomain = val.clone();
+            }
             "--stdio" => stdio = true,
             "--no-auth" => require_auth = false,
             "--port" => {
@@ -123,6 +170,12 @@ fn main() {
         mcp_http::ServerOptions {
             port,
             mode: mode.clone(),
+            tunnel: mcp_http::TunnelConfig {
+                provider: Some(provider),
+                tunnel_token,
+                public_url_override,
+                subdomain,
+            },
             token,
             require_auth,
             native_lib_dir: None,
@@ -156,6 +209,9 @@ fn main() {
         let st = handle.status();
         if mode == mcp_http::McpMode::OnlineHttps && !printed_online {
             if st.public_base_url.is_some() {
+                if let Some(ap) = &st.active_provider {
+                    println!("Provider    : {ap}");
+                }
                 println!("1-Paste URL: {}", st.best_paste_url());
                 if let Some(pub_url) = &st.public_url {
                     println!("Header URL : {pub_url}");

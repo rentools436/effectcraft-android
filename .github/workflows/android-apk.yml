@@ -26,7 +26,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       ANDROID_API_LEVEL: 35
-      ANDROID_BUILD_NUMBER: "7"
+      ANDROID_BUILD_NUMBER: "8"
     steps:
       - uses: actions/checkout@v4
 
@@ -78,6 +78,23 @@ jobs:
           mkdir -p target/mcp-bin
           cp tools/android/prebuilt/arm64-v8a/libcloudflared.so target/mcp-bin/cloudflared-android-arm64
 
+      - name: Build Android-safe ectunnel helper (Pinggy, localhost.run, Serveo, custom SSH)
+        run: |
+          mkdir -p tools/android/prebuilt/arm64-v8a target/mcp-bin
+          (
+            cd tools/android/ectunnel
+            go mod tidy
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+              go build -trimpath \
+              -ldflags "-s -w" \
+              -o "$GITHUB_WORKSPACE/tools/android/prebuilt/arm64-v8a/libectunnel.so" \
+              .
+          )
+          chmod 755 tools/android/prebuilt/arm64-v8a/libectunnel.so
+          cp tools/android/prebuilt/arm64-v8a/libectunnel.so target/mcp-bin/ectunnel-android-arm64
+          ls -lh tools/android/prebuilt/arm64-v8a/libectunnel.so
+          file tools/android/prebuilt/arm64-v8a/libectunnel.so
+
       - name: Build standalone effectcraft-mcp binary (arm64-android)
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
@@ -121,4 +138,5 @@ jobs:
           path: |
             target/mcp-bin/effectcraft-mcp-aarch64-linux-android
             target/mcp-bin/cloudflared-android-arm64
+            target/mcp-bin/ectunnel-android-arm64
           retention-days: 14

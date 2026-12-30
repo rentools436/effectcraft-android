@@ -20,7 +20,7 @@ use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -53,10 +53,84 @@ impl McpMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunnelProvider {
+    /// Tries Pinggy -> localhost.run -> Serveo -> Cloudflare Quick automatically.
+    Auto,
+    /// Pinggy (`a.pinggy.io:443`) — zero account, instant (3–6s), verified HTTP 200 JSON-RPC.
+    Pinggy,
+    /// localhost.run (`*.lhr.life`) — zero account SSH reverse tunnel.
+    LocalhostRun,
+    /// Serveo (`*.serveousercontent.com`) — zero account, optional custom subdomain.
+    Serveo,
+    /// Cloudflare Quick Tunnel (`*.trycloudflare.com`) — Android-DNS-patched `cloudflared`.
+    CloudflareQuick,
+    /// Cloudflare Named Tunnel (`cloudflared tunnel run --token <tok>`) — permanent custom domain.
+    CloudflareNamed,
+}
+
+impl TunnelProvider {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Pinggy,
+        Self::LocalhostRun,
+        Self::Serveo,
+        Self::CloudflareQuick,
+        Self::CloudflareNamed,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Pinggy => "pinggy",
+            Self::LocalhostRun => "localhost-run",
+            Self::Serveo => "serveo",
+            Self::CloudflareQuick => "cf-quick",
+            Self::CloudflareNamed => "cf-named",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Pinggy => "Pinggy",
+            Self::LocalhostRun => "localhost.run",
+            Self::Serveo => "Serveo",
+            Self::CloudflareQuick => "CF Quick",
+            Self::CloudflareNamed => "CF Named",
+        }
+    }
+
+    pub fn button_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Best)",
+            Self::Pinggy => "Pinggy ⚡",
+            Self::LocalhostRun => "localhost.run",
+            Self::Serveo => "Serveo",
+            Self::CloudflareQuick => "CF Quick",
+            Self::CloudflareNamed => "CF Named",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "pinggy" => Some(Self::Pinggy),
+            "localhost-run" | "localhostrun" | "lhr" => Some(Self::LocalhostRun),
+            "serveo" => Some(Self::Serveo),
+            "cf-quick" | "cf" | "cloudflare" | "cloudflare-quick" => Some(Self::CloudflareQuick),
+            "cf-named" | "cloudflare-named" | "named" => Some(Self::CloudflareNamed),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct McpStatus {
     pub running: bool,
     pub mode: McpMode,
+    pub provider: TunnelProvider,
+    pub active_provider: Option<String>,
     pub port: u16,
     pub token: String,
     pub require_auth: bool,
@@ -75,6 +149,8 @@ impl Default for McpStatus {
         Self {
             running: false,
             mode: McpMode::Local,
+            provider: TunnelProvider::Auto,
+            active_provider: None,
             port: DEFAULT_MCP_PORT,
             token: String::new(),
             require_auth: true,
@@ -170,6 +246,12 @@ impl McpServerHandle {
         s
     }
 
+    /// Live-updates auth enforcement on a running server so toggling `Require Auth` takes effect immediately.
+    pub fn set_require_auth(&self, require_auth: bool) {
+        let mut st = self.shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+        st.require_auth = require_auth;
+    }
+
     pub fn stop(&self) {
         self.shared.running.store(false, Ordering::Release);
         let _ = TcpStream::connect(("127.0.0.1", self.port));
@@ -182,6 +264,7 @@ impl McpServerHandle {
         }
         let mut st = self.shared.status.lock().unwrap_or_else(PoisonError::into_inner);
         st.running = false;
+        st.active_provider = None;
         st.public_base_url = None;
         st.public_url = None;
         st.state_label = "Stopped".to_owned();
@@ -194,9 +277,18 @@ impl Drop for McpServerHandle {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct TunnelConfig {
+    pub provider: Option<TunnelProvider>,
+    pub tunnel_token: String,
+    pub public_url_override: String,
+    pub subdomain: String,
+}
+
 pub struct ServerOptions {
     pub port: u16,
     pub mode: McpMode,
+    pub tunnel: TunnelConfig,
     pub token: Option<String>,
     pub require_auth: bool,
     pub native_lib_dir: Option<PathBuf>,
@@ -334,9 +426,10 @@ pub fn start_server(mut server: McpServer, opts: ServerOptions) -> Result<McpSer
     let extra_count = opts.extra_descriptors.as_ref().map_or(0, |f| f().len());
     let tools_count = tools::available(true).count() + extra_count + engine_commands_count;
 
+    let provider = opts.tunnel.provider.unwrap_or(TunnelProvider::Auto);
     let initial_label = match opts.mode {
         McpMode::Local => "Local MCP Ready".to_owned(),
-        McpMode::OnlineHttps => "Starting HTTPS Tunnel…".to_owned(),
+        McpMode::OnlineHttps => format!("Connecting via {}…", provider.short_label()),
     };
 
     if let Some(flag) = &opts.keepalive_flag {
@@ -350,6 +443,8 @@ pub fn start_server(mut server: McpServer, opts: ServerOptions) -> Result<McpSer
         status: Mutex::new(McpStatus {
             running: true,
             mode: opts.mode.clone(),
+            provider,
+            active_provider: None,
             port: actual_port,
             token,
             require_auth: opts.require_auth,
@@ -394,9 +489,10 @@ pub fn start_server(mut server: McpServer, opts: ServerOptions) -> Result<McpSer
         let tunnel_shared = Arc::clone(&shared);
         let native_lib_dir = opts.native_lib_dir;
         let data_dir = opts.data_dir;
+        let tunnel_cfg = opts.tunnel;
         thread::Builder::new()
             .name("ec-mcp-tunnel".into())
-            .spawn(move || run_tunnel_worker(tunnel_shared, actual_port, native_lib_dir, data_dir))
+            .spawn(move || run_tunnel_worker(tunnel_shared, actual_port, tunnel_cfg, native_lib_dir, data_dir))
             .map_err(|e| format!("failed to spawn HTTPS tunnel thread: {e}"))?;
     }
 
@@ -583,6 +679,8 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) {
             "ok": true,
             "running": shared.running.load(Ordering::Acquire),
             "mode": st.mode.as_str(),
+            "provider": st.provider.as_str(),
+            "active_provider": st.active_provider,
             "port": st.port,
             "local_url": st.local_url,
             "public_url": st.public_url,
@@ -797,22 +895,36 @@ fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
-fn locate_cloudflared(native_lib_dir: Option<&Path>, data_dir: Option<&Path>) -> Option<PathBuf> {
+fn locate_helper(
+    native_lib_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+    lib_name: &str,
+    bin_name: &str,
+) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = native_lib_dir {
-        candidates.push(dir.join("libcloudflared.so"));
-        candidates.push(dir.join("cloudflared"));
+        candidates.push(dir.join(lib_name));
+        candidates.push(dir.join(bin_name));
     }
     if let Some(dir) = data_dir {
-        candidates.push(dir.join("bin").join("cloudflared"));
+        candidates.push(dir.join("bin").join(bin_name));
     }
-    candidates.push(PathBuf::from("/data/user/0/com.agy/files/usr/bin/cloudflared"));
+    candidates.push(PathBuf::from(format!("/data/user/0/com.agy/files/.effectcraft-mcp/bin/{bin_name}")));
+    candidates.push(PathBuf::from(format!("/data/user/0/com.agy/files/usr/bin/{bin_name}")));
     if let Ok(path_env) = std::env::var("PATH") {
         for p in std::env::split_paths(&path_env) {
-            candidates.push(p.join("cloudflared"));
+            candidates.push(p.join(bin_name));
         }
     }
     candidates.into_iter().find(|p| is_executable_file(p))
+}
+
+fn locate_cloudflared(native_lib_dir: Option<&Path>, data_dir: Option<&Path>) -> Option<PathBuf> {
+    locate_helper(native_lib_dir, data_dir, "libcloudflared.so", "cloudflared")
+}
+
+fn locate_ectunnel(native_lib_dir: Option<&Path>, data_dir: Option<&Path>) -> Option<PathBuf> {
+    locate_helper(native_lib_dir, data_dir, "libectunnel.so", "ectunnel")
 }
 
 fn try_download_cloudflared(data_dir: &Path) -> Result<PathBuf, String> {
@@ -843,26 +955,79 @@ fn try_download_cloudflared(data_dir: &Path) -> Result<PathBuf, String> {
 /// Strictly matches ONLY a real assigned Cloudflare Quick Tunnel URL (`https://<subdomain>.trycloudflare.com`),
 /// explicitly rejecting `api.trycloudflare.com/tunnel`, `www.trycloudflare.com`, `docs.trycloudflare.com`, etc.
 pub fn extract_trycloudflare_url(line: &str) -> Option<String> {
+    extract_provider_url(line, TunnelProvider::CloudflareQuick)
+}
+
+/// Strictly extracts a real assigned public HTTPS base URL for the given tunnel provider,
+/// rejecting marketing/dashboard/API URLs (`dashboard.pinggy.io`, `console.serveo.net`, `api.trycloudflare.com`, etc.).
+pub fn extract_provider_url(line: &str, provider: TunnelProvider) -> Option<String> {
     let mut search = line;
+    let mut pinggy_fallback: Option<String> = None;
     while let Some(idx) = search.find("https://") {
         let rest = &search[idx + 8..];
         let end = rest
             .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.')
             .unwrap_or(rest.len());
         let host = &rest[..end];
-        if let Some(sub) = host.strip_suffix(".trycloudflare.com") {
-            let sub_lower = sub.to_ascii_lowercase();
-            let reserved = matches!(
-                sub_lower.as_str(),
-                "" | "api" | "www" | "developers" | "docs" | "dash" | "support"
-            );
-            if !reserved && !sub_lower.contains('.') && sub_lower.len() >= 4 {
-                return Some(format!("https://{host}"));
+        let host_lower = host.to_ascii_lowercase();
+        let matched = match provider {
+            TunnelProvider::CloudflareQuick => {
+                if let Some(sub) = host_lower.strip_suffix(".trycloudflare.com") {
+                    let reserved = matches!(
+                        sub,
+                        "" | "api" | "www" | "developers" | "docs" | "dash" | "support"
+                    );
+                    !reserved && !sub.contains('.') && sub.len() >= 4
+                } else {
+                    false
+                }
             }
+            TunnelProvider::Pinggy => {
+                let suffixes = [
+                    ".free.pinggy.net",
+                    ".run.pinggy-free.link",
+                    ".free.pinggy.link",
+                    ".a.free.pinggy.link",
+                    ".pinggy.link",
+                    ".a.pinggy.link",
+                ];
+                let ok = suffixes.iter().any(|sfx| {
+                    host_lower
+                        .strip_suffix(sfx)
+                        .is_some_and(|sub| !sub.is_empty() && !matches!(sub, "dashboard" | "www" | "docs" | "api"))
+                });
+                if ok {
+                    if host_lower.ends_with(".free.pinggy.net") {
+                        return Some(format!("https://{host}"));
+                    }
+                    if pinggy_fallback.is_none() {
+                        pinggy_fallback = Some(format!("https://{host}"));
+                    }
+                }
+                false
+            }
+            TunnelProvider::LocalhostRun => {
+                [".lhr.life", ".lhr.rocks"].iter().any(|sfx| {
+                    host_lower
+                        .strip_suffix(sfx)
+                        .is_some_and(|sub| !sub.is_empty() && !sub.contains('.') && !matches!(sub, "admin" | "www" | "docs"))
+                })
+            }
+            TunnelProvider::Serveo => {
+                [".serveousercontent.com", ".serveo.net"].iter().any(|sfx| {
+                    host_lower
+                        .strip_suffix(sfx)
+                        .is_some_and(|sub| !sub.is_empty() && !matches!(sub, "console" | "www" | "docs" | "api"))
+                })
+            }
+            TunnelProvider::Auto | TunnelProvider::CloudflareNamed => false,
+        };
+        if matched {
+            return Some(format!("https://{host}"));
         }
         search = &rest[end..];
     }
-    None
+    pinggy_fallback
 }
 
 fn pick_android_ssl_cert_dir() -> Option<&'static str> {
@@ -1015,40 +1180,26 @@ fn start_dns_relay(shared: Arc<SharedState>) -> Option<u16> {
     Some(port)
 }
 
-fn run_tunnel_worker(
-    shared: Arc<SharedState>,
-    port: u16,
-    native_lib_dir: Option<PathBuf>,
-    data_dir: Option<PathBuf>,
-) {
-    let binary = match locate_cloudflared(native_lib_dir.as_deref(), data_dir.as_deref()) {
-        Some(p) => p,
-        None => {
-            if let Some(dir) = &data_dir {
-                {
-                    let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.state_label = "Downloading cloudflared…".to_owned();
-                }
-                match try_download_cloudflared(dir) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
-                        st.state_label = "Local Ready (Tunnel Missing)".to_owned();
-                        st.last_error = Some(err);
-                        return;
-                    }
-                }
-            } else {
-                let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
-                st.state_label = "Local Ready (No cloudflared)".to_owned();
-                st.last_error = Some("cloudflared binary not found in nativeLibraryDir or PATH".to_owned());
-                return;
+fn kill_tunnel_child(shared: &SharedState) {
+    if let Some(mut child) = shared.tunnel_child.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn pipe_reader_thread(stream: Option<impl Read + Send + 'static>, tx: mpsc::Sender<String>) {
+    let Some(s) = stream else { return };
+    let _ = thread::Builder::new().name("ec-tunnel-io".into()).spawn(move || {
+        let reader = BufReader::new(s);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
             }
         }
-    };
+    });
+}
 
-    let dns_port = start_dns_relay(Arc::clone(&shared));
-    let mut cmd = Command::new(&binary);
+fn configure_android_env(cmd: &mut Command, dns_port: Option<u16>) {
     cmd.env_remove("LD_LIBRARY_PATH");
     if let Some(dp) = dns_port {
         cmd.env("EC_DNS_SERVERS", format!("127.0.0.1:{dp}"));
@@ -1057,79 +1208,276 @@ fn run_tunnel_worker(
     if let Some(cert_dir) = pick_android_ssl_cert_dir() {
         cmd.env("SSL_CERT_DIR", cert_dir);
     }
-    let mut child = match cmd
-        .args([
-            "tunnel",
-            "--no-autoupdate",
-            "--protocol",
-            "http2",
-            "--edge-ip-version",
-            "4",
-            "--url",
-        ])
-        .arg(format!("http://127.0.0.1:{port}"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
+}
+
+fn normalize_https_base(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+    Some(with_scheme.trim_end_matches("/mcp").to_owned())
+}
+
+enum AttemptOutcome {
+    Stopped,
+    Failed(String),
+}
+
+struct AttemptEnv<'a> {
+    dns_port: Option<u16>,
+    native_lib_dir: Option<&'a Path>,
+    data_dir: Option<&'a Path>,
+    allow_fallback: bool,
+}
+
+fn run_single_provider(
+    shared: &Arc<SharedState>,
+    provider: TunnelProvider,
+    port: u16,
+    cfg: &TunnelConfig,
+    env: AttemptEnv<'_>,
+) -> AttemptOutcome {
+    let AttemptEnv { dns_port, native_lib_dir, data_dir, allow_fallback } = env;
     {
+        let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+        st.state_label = format!("Connecting via {}…", provider.short_label());
+        st.active_provider = None;
+        st.public_base_url = None;
+        st.public_url = None;
+        st.last_error = None;
+    }
+
+    let mut cmd = match provider {
+        TunnelProvider::Pinggy | TunnelProvider::LocalhostRun | TunnelProvider::Serveo => {
+            let Some(bin) = locate_ectunnel(native_lib_dir, data_dir) else {
+                return AttemptOutcome::Failed("ectunnel helper binary not found".to_owned());
+            };
+            let mut c = Command::new(&bin);
+            configure_android_env(&mut c, dns_port);
+            c.args(["--provider", provider.as_str(), "--local"])
+                .arg(format!("127.0.0.1:{port}"));
+            if provider == TunnelProvider::Pinggy && !cfg.tunnel_token.trim().is_empty() {
+                c.args(["--token", cfg.tunnel_token.trim()]);
+            }
+            if provider == TunnelProvider::Serveo && !cfg.subdomain.trim().is_empty() {
+                c.args(["--subdomain", cfg.subdomain.trim()]);
+            }
+            c
+        }
+        TunnelProvider::CloudflareQuick => {
+            let bin = match locate_cloudflared(native_lib_dir, data_dir) {
+                Some(p) => p,
+                None => match data_dir {
+                    Some(dir) => {
+                        {
+                            let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+                            st.state_label = "Downloading cloudflared…".to_owned();
+                        }
+                        match try_download_cloudflared(dir) {
+                            Ok(p) => p,
+                            Err(e) => return AttemptOutcome::Failed(e),
+                        }
+                    }
+                    None => return AttemptOutcome::Failed("cloudflared binary not found".to_owned()),
+                },
+            };
+            let mut c = Command::new(&bin);
+            configure_android_env(&mut c, dns_port);
+            c.args([
+                "tunnel",
+                "--no-autoupdate",
+                "--protocol",
+                "http2",
+                "--edge-ip-version",
+                "4",
+                "--url",
+            ])
+            .arg(format!("http://127.0.0.1:{port}"));
+            c
+        }
+        TunnelProvider::CloudflareNamed => {
+            let token = cfg.tunnel_token.trim();
+            if token.is_empty() {
+                return AttemptOutcome::Failed("Cloudflare Named Tunnel requires a tunnel token".to_owned());
+            }
+            let Some(bin) = locate_cloudflared(native_lib_dir, data_dir) else {
+                return AttemptOutcome::Failed("cloudflared binary not found".to_owned());
+            };
+            let mut c = Command::new(&bin);
+            configure_android_env(&mut c, dns_port);
+            c.args(["tunnel", "--no-autoupdate", "run", "--token", token]);
+            c
+        }
+        TunnelProvider::Auto => return AttemptOutcome::Failed("internal: Auto expanded".to_owned()),
+    };
+
+    let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(err) => {
-            let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
-            st.state_label = "Local Ready (Tunnel Failed)".to_owned();
-            st.last_error = Some(format!("failed to start {}: {err}", binary.display()));
-            return;
+            return AttemptOutcome::Failed(format!("failed to start {}: {err}", provider.short_label()));
         }
     };
 
-    let stderr = child.stderr.take();
+    let (tx, rx) = mpsc::channel::<String>();
+    pipe_reader_thread(child.stdout.take(), tx.clone());
+    pipe_reader_thread(child.stderr.take(), tx);
     *shared.tunnel_child.lock().unwrap_or_else(PoisonError::into_inner) = Some(child);
+
+    if provider == TunnelProvider::CloudflareNamed
+        && let Some(base) = normalize_https_base(&cfg.public_url_override)
+    {
+        let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+        st.public_base_url = Some(base.clone());
+        st.public_url = Some(format!("{base}/mcp"));
+        st.active_provider = Some(provider.short_label().to_owned());
+        st.state_label = format!("Connecting via {}…", provider.short_label());
+    }
+
+    let deadline = if allow_fallback {
+        let secs = match provider {
+            TunnelProvider::CloudflareQuick => 25,
+            _ => 15,
+        };
+        Some(Instant::now() + Duration::from_secs(secs))
+    } else {
+        None
+    };
+
+    let mut got_url = false;
     let mut last_line = String::new();
     let mut err_hint = String::new();
 
-    if let Some(err_stream) = stderr {
-        let reader = BufReader::new(err_stream);
-        for line in reader.lines().map_while(Result::ok) {
-            if !shared.running.load(Ordering::Acquire) {
-                break;
-            }
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                last_line = trimmed.to_owned();
-                if trimmed.contains(" ERR ") || trimmed.contains("failed to ") {
-                    err_hint = trimmed.to_owned();
+    loop {
+        if !shared.running.load(Ordering::Acquire) {
+            kill_tunnel_child(shared);
+            return AttemptOutcome::Stopped;
+        }
+        let timeout = if !got_url && let Some(dl) = deadline {
+            match dl.checked_duration_since(Instant::now()) {
+                Some(rem) => rem.min(Duration::from_millis(300)),
+                None => {
+                    kill_tunnel_child(shared);
+                    return AttemptOutcome::Failed(format!("{} timed out waiting for HTTPS URL", provider.short_label()));
                 }
             }
-            if let Some(base_url) = extract_trycloudflare_url(&line) {
-                let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
-                st.public_base_url = Some(base_url.clone());
-                st.public_url = Some(format!("{base_url}/mcp"));
-                if st.state_label != "Online HTTPS Ready" {
-                    st.state_label = "HTTPS Tunnel Connecting…".to_owned();
+        } else {
+            Duration::from_millis(300)
+        };
+
+        match rx.recv_timeout(timeout) {
+            Ok(line) => {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    last_line = trimmed.to_owned();
+                    if trimmed.contains(" ERR ")
+                        || trimmed.contains("failed to ")
+                        || trimmed.contains("ectunnel failed")
+                        || trimmed.contains("ectunnel error")
+                    {
+                        err_hint = trimmed.to_owned();
+                    }
                 }
-                st.last_error = None;
-            }
-            if line.contains("Registered tunnel connection") {
-                let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
-                if st.public_base_url.is_some() {
-                    st.state_label = "Online HTTPS Ready".to_owned();
+                if provider != TunnelProvider::CloudflareNamed
+                    && let Some(base_url) = extract_provider_url(&line, provider)
+                {
+                    got_url = true;
+                    let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.public_base_url = Some(base_url.clone());
+                    st.public_url = Some(format!("{base_url}/mcp"));
+                    st.active_provider = Some(provider.short_label().to_owned());
+                    if matches!(
+                        provider,
+                        TunnelProvider::Pinggy | TunnelProvider::LocalhostRun | TunnelProvider::Serveo
+                    ) {
+                        st.state_label = format!("Online HTTPS Ready ({})", provider.short_label());
+                    } else if !st.state_label.starts_with("Online HTTPS Ready") {
+                        st.state_label = format!("{} Connecting…", provider.short_label());
+                    }
                     st.last_error = None;
                 }
+                if line.contains("Registered tunnel connection") {
+                    got_url = true;
+                    let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.active_provider = Some(provider.short_label().to_owned());
+                    st.state_label = format!("Online HTTPS Ready ({})", provider.short_label());
+                    st.last_error = None;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    kill_tunnel_child(shared);
+    if !shared.running.load(Ordering::Acquire) {
+        return AttemptOutcome::Stopped;
+    }
+    let reason = if !err_hint.is_empty() {
+        err_hint
+    } else if !last_line.is_empty() {
+        last_line
+    } else {
+        format!("{} exited unexpectedly", provider.short_label())
+    };
+    AttemptOutcome::Failed(reason)
+}
+
+fn run_tunnel_worker(
+    shared: Arc<SharedState>,
+    port: u16,
+    cfg: TunnelConfig,
+    native_lib_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) {
+    let dns_port = start_dns_relay(Arc::clone(&shared));
+    let requested = cfg.provider.unwrap_or(TunnelProvider::Auto);
+    let plan: Vec<TunnelProvider> = match requested {
+        TunnelProvider::Auto => vec![
+            TunnelProvider::Pinggy,
+            TunnelProvider::LocalhostRun,
+            TunnelProvider::Serveo,
+            TunnelProvider::CloudflareQuick,
+        ],
+        other => vec![other],
+    };
+    let allow_fallback = plan.len() > 1;
+    let mut errors = Vec::new();
+
+    for (idx, provider) in plan.iter().copied().enumerate() {
+        if !shared.running.load(Ordering::Acquire) {
+            return;
+        }
+        let has_more = idx + 1 < plan.len();
+        match run_single_provider(
+            &shared,
+            provider,
+            port,
+            &cfg,
+            AttemptEnv {
+                dns_port,
+                native_lib_dir: native_lib_dir.as_deref(),
+                data_dir: data_dir.as_deref(),
+                allow_fallback: allow_fallback && has_more,
+            },
+        ) {
+            AttemptOutcome::Stopped => return,
+            AttemptOutcome::Failed(reason) => {
+                errors.push(format!("{}: {reason}", provider.short_label()));
             }
         }
     }
 
     if shared.running.load(Ordering::Acquire) {
         let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+        st.active_provider = None;
         st.public_base_url = None;
         st.public_url = None;
         st.state_label = "Local Ready (Tunnel Exited)".to_owned();
-        let reason = if !err_hint.is_empty() {
-            err_hint
-        } else if !last_line.is_empty() {
-            last_line
-        } else {
-            "cloudflared exited unexpectedly".to_owned()
-        };
-        st.last_error = Some(format!("cloudflared exited: {reason}"));
+        st.last_error = Some(errors.join(" | "));
     }
 }
