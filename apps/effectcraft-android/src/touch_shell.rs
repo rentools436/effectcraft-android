@@ -724,10 +724,11 @@ fn start_mcp_server(state: &mut TouchShellState, mode: mcp_http::McpMode) {
         port,
         mode: mode.clone(),
         token: None,
-        require_auth: if mode == mcp_http::McpMode::OnlineHttps { true } else { state.mcp_require_auth },
+        require_auth: state.mcp_require_auth,
         native_lib_dir,
         data_dir: Some(state.files_dir.clone()),
         keepalive_flag: Some(state.config_dir.join(".mcp_keepalive")),
+        preload_catalog: false,
         extra_descriptors: Some(std::sync::Arc::new(extra_mcp_descriptors)),
         extra_handler: Some(extra_handler),
     };
@@ -787,27 +788,33 @@ fn draw_mcp_container(ui: &mut egui::Ui, state: &mut TouchShellState) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Port:").size(11.5));
         ui.add(egui::TextEdit::singleline(&mut state.mcp_port_text).desired_width(68.0));
-        ui.checkbox(&mut state.mcp_require_auth, "Bearer Auth (Local)");
+        ui.checkbox(&mut state.mcp_require_auth, "Require Auth");
     });
 
     if st.running {
-        section_header(ui, "ENDPOINTS & 1-TAP COPY");
-        ui.label(egui::RichText::new(format!("Local: {}", st.local_url)).size(11.0).monospace());
-        if let Some(pub_url) = &st.public_url {
-            ui.label(egui::RichText::new(format!("HTTPS: {pub_url}")).size(11.0).monospace().color(Color32::from_rgb(138, 224, 172)));
+        let paste_url = st.best_paste_url();
+        section_header(ui, "1-URL PASTE (GEMINI / CLAUDE / CHATGPT / REA)");
+        ui.label(egui::RichText::new(format!("Local: {}", st.local_url)).size(10.5).monospace());
+        if st.public_base_url.is_some() {
+            ui.label(
+                egui::RichText::new(format!("HTTPS: {paste_url}"))
+                    .size(10.5)
+                    .monospace()
+                    .color(Color32::from_rgb(138, 224, 172)),
+            );
         }
         if st.require_auth && !st.token.is_empty() {
-            ui.label(egui::RichText::new(format!("Token: {}", st.token)).size(10.5).monospace());
+            ui.label(egui::RichText::new(format!("Token: {}", st.token)).size(10.0).monospace());
         }
         let config_dir = state.config_dir.clone();
         ui.horizontal_wrapped(|ui| {
+            if st.public_base_url.is_some()
+                && pill_button(ui, "Copy 1-Paste HTTPS URL", true).clicked()
+            {
+                copy_to_android_clipboard(&config_dir, &paste_url, state, "1-Paste HTTPS URL");
+            }
             if pill_button(ui, "Copy Local URL", false).clicked() {
                 copy_to_android_clipboard(&config_dir, &st.local_url, state, "Local URL");
-            }
-            if let Some(pub_url) = &st.public_url
-                && pill_button(ui, "Copy HTTPS URL", true).clicked()
-            {
-                copy_to_android_clipboard(&config_dir, pub_url, state, "HTTPS URL");
             }
             if st.require_auth
                 && !st.token.is_empty()

@@ -128,6 +128,7 @@ fn main() {
             native_lib_dir: None,
             data_dir,
             keepalive_flag: None,
+            preload_catalog: true,
             extra_descriptors: None,
             extra_handler: None,
         },
@@ -147,15 +148,18 @@ fn main() {
     } else {
         println!("Auth      : disabled (--no-auth)");
     }
-    println!("Tools     : {} wired", init.tools_count);
+    println!("Tools     : {} total ({} engine commands + curated)", init.tools_count, init.engine_commands_count);
 
     let mut printed_online = false;
     let keep = Arc::new(AtomicBool::new(true));
     while keep.load(Ordering::Relaxed) {
         let st = handle.status();
         if mode == mcp_http::McpMode::OnlineHttps && !printed_online {
-            if let Some(pub_url) = &st.public_url {
-                println!("Online URL: {pub_url}");
+            if st.public_base_url.is_some() {
+                println!("1-Paste URL: {}", st.best_paste_url());
+                if let Some(pub_url) = &st.public_url {
+                    println!("Header URL : {pub_url}");
+                }
                 println!("\nMCP Client Config:\n{}", st.client_config_json());
                 printed_online = true;
             } else if let Some(err) = &st.last_error {
