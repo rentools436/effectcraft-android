@@ -31,6 +31,7 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 cpal = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "android-native-activity"] }
 egui = { workspace = true }
+effectcraft-automation = { workspace = true }
 effectcraft-engine = { workspace = true }
 effectcraft-host = { workspace = true }
 effectcraft-ui-egui = { workspace = true }

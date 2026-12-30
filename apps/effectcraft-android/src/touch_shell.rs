@@ -15,12 +15,13 @@
 
 use std::path::{Path, PathBuf};
 
+use effectcraft_automation::{Backend, BridgeClient, McpServer, SignIn};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::state::Tool;
 use egui::{Color32, CornerRadius, Rect, Stroke, UiBuilder, pos2, vec2};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::{mobile_presets, velato_bridge};
+use crate::{mcp_http, mobile_presets, velato_bridge};
 
 const BAR_HEIGHT: f32 = 36.0;
 const SIDE_CARD_W: f32 = 264.0;
@@ -36,6 +37,7 @@ pub enum Container {
     View,
     Presets,
     Media,
+    Mcp,
 }
 
 pub struct TouchShellState {
@@ -46,10 +48,16 @@ pub struct TouchShellState {
     pub lottie_path: String,
     pub feedback: String,
     pub feedback_is_error: bool,
+    pub files_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub ctrl_addr: Option<String>,
+    pub mcp_port_text: String,
+    pub mcp_require_auth: bool,
+    pub mcp_handle: Option<mcp_http::McpServerHandle>,
 }
 
-impl Default for TouchShellState {
-    fn default() -> Self {
+impl TouchShellState {
+    pub fn new(files_dir: PathBuf, config_dir: PathBuf, ctrl_addr: Option<String>) -> Self {
         Self {
             open: Container::None,
             focus_mode: false,
@@ -58,11 +66,14 @@ impl Default for TouchShellState {
             lottie_path: String::new(),
             feedback: "All tools are classified inside containers below — zero features removed.".to_owned(),
             feedback_is_error: false,
+            files_dir,
+            config_dir,
+            ctrl_addr,
+            mcp_port_text: mcp_http::DEFAULT_MCP_PORT.to_string(),
+            mcp_require_auth: true,
+            mcp_handle: None,
         }
     }
-}
-
-impl TouchShellState {
     pub fn set_ok(&mut self, msg: impl Into<String>) {
         self.feedback = msg.into();
         self.feedback_is_error = false;
@@ -273,6 +284,15 @@ pub fn draw_bottom_bar(
                 }
                 if pill_button(ui, &label("Lottie", Container::Media), open == Container::Media).clicked() {
                     state.toggle(Container::Media);
+                }
+                let mcp_running = state.mcp_handle.as_ref().is_some_and(|h| h.status().running);
+                let mcp_label = if mcp_running {
+                    if open == Container::Mcp { "● MCP ▴".to_owned() } else { "● MCP ▾".to_owned() }
+                } else {
+                    label("MCP", Container::Mcp)
+                };
+                if pill_button(ui, &mcp_label, open == Container::Mcp || mcp_running).clicked() {
+                    state.toggle(Container::Mcp);
                 }
                 if pill_button(ui, "⤢ Focus", state.focus_mode).clicked() {
                     toggle_focus_mode(app, state);
@@ -491,6 +511,318 @@ fn draw_media_container(
     });
 }
 
+fn copy_to_android_clipboard(config_dir: &Path, text: &str, state: &mut TouchShellState, label: &str) {
+    let _ = std::fs::create_dir_all(config_dir);
+    let tmp = config_dir.join(".mcp_copy.tmp");
+    let target = config_dir.join(".mcp_copy");
+    if std::fs::write(&tmp, text.as_bytes()).is_ok() && std::fs::rename(&tmp, &target).is_ok() {
+        state.set_ok(format!("Copied {label} to clipboard."));
+    } else {
+        state.set_err(format!("Failed to copy {label}."));
+    }
+}
+
+fn extra_mcp_descriptors() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "mobile_preset_list",
+            "title": "List Mobile Rhai Presets",
+            "description": "Lists built-in 1-tap Rhai motion presets available on Android.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        }),
+        json!({
+            "name": "mobile_preset_run",
+            "title": "Run Mobile Rhai Preset",
+            "description": "Runs a built-in preset by `preset` id or executes a custom `script` via Rhai on the live EffectCraft session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": {"type": "string", "description": "Preset id from mobile_preset_list"},
+                    "script": {"type": "string", "description": "Custom Rhai macro script"}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "lottie_validate",
+            "title": "Validate Lottie JSON (Velato)",
+            "description": "Panic-guarded Velato 0.13 Lottie JSON validator returning dimensions, fps, duration, and layer counts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Absolute path to Lottie .json file"}
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+fn start_mcp_server(state: &mut TouchShellState, mode: mcp_http::McpMode) {
+    if let Some(old) = state.mcp_handle.take() {
+        old.stop();
+    }
+    let Some(ctrl_addr) = state.ctrl_addr.clone() else {
+        state.set_err("Live control bridge unavailable.");
+        return;
+    };
+    let port = state.mcp_port_text.trim().parse::<u16>().unwrap_or(mcp_http::DEFAULT_MCP_PORT);
+    let client = match BridgeClient::new(&ctrl_addr, SignIn::None) {
+        Ok(c) => c,
+        Err(e) => {
+            state.set_err(format!("Bridge connect error: {e}"));
+            return;
+        }
+    };
+    let server = McpServer::new(Backend::window(client));
+    let native_lib_dir = std::fs::read_to_string(state.config_dir.join("native_lib_dir.txt"))
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_dir());
+
+    let extra_handler: mcp_http::ExtraToolsFn = std::sync::Arc::new(move |name, args| match name {
+        "mobile_preset_list" => {
+            let list: Vec<Value> = mobile_presets::PRESETS
+                .iter()
+                .map(|p| json!({"id": p.id, "label": p.label, "description": p.description}))
+                .collect();
+            Some(Ok(json!({"presets": list})))
+        }
+        "lottie_validate" => {
+            let Some(path_str) = args.get("path").and_then(Value::as_str) else {
+                return Some(Err("missing `path`".to_owned()));
+            };
+            match velato_bridge::validate_lottie_file(Path::new(path_str)) {
+                Ok(s) => Some(Ok(json!({
+                    "valid": true,
+                    "summary": s.format_short(),
+                    "width": s.width,
+                    "height": s.height,
+                    "frame_rate": s.frame_rate,
+                    "layers": s.layers,
+                    "assets": s.assets,
+                    "images": s.images
+                }))),
+                Err(e) => Some(Err(e)),
+            }
+        }
+        "mobile_preset_run" => {
+            let script = if let Some(id) = args.get("preset").and_then(Value::as_str) {
+                match mobile_presets::PRESETS.iter().find(|p| p.id == id) {
+                    Some(p) => p.script.to_owned(),
+                    None => return Some(Err(format!("unknown preset `{id}`"))),
+                }
+            } else if let Some(s) = args.get("script").and_then(Value::as_str) {
+                s.to_owned()
+            } else {
+                return Some(Err("provide `preset` or `script`".to_owned()));
+            };
+            let ops = match mobile_presets::record_script(&script) {
+                Ok(o) => o,
+                Err(e) => return Some(Err(e)),
+            };
+            let mut bridge = match BridgeClient::new(&ctrl_addr, SignIn::None) {
+                Ok(c) => c,
+                Err(e) => return Some(Err(format!("bridge error: {e}"))),
+            };
+            let mut slots: Vec<Option<u64>> = Vec::with_capacity(ops.len());
+            let mut applied = 0usize;
+            for op in ops {
+                let created_id = match op {
+                    mobile_presets::MacroOp::EnsureLayer { name } => {
+                        let sel = bridge.call("ui.inspect", json!({})).ok();
+                        let existing = sel
+                            .as_ref()
+                            .and_then(|v| v.pointer("/selectedLayers/0"))
+                            .and_then(Value::as_u64);
+                        if let Some(id) = existing {
+                            Some(id)
+                        } else {
+                            let res = bridge.call("engine.execute", json!({"command": "layer.newSolid", "params": {"name": name, "color": "#2f6df6"}}));
+                            match res {
+                                Ok(v) => {
+                                    applied += 1;
+                                    v.get("layer").and_then(Value::as_u64)
+                                }
+                                Err(e) => return Some(Err(format!("layer.newSolid failed: {e}"))),
+                            }
+                        }
+                    }
+                    mobile_presets::MacroOp::AddText { text } => {
+                        match bridge.call("engine.execute", json!({"command": "layer.newText", "params": {"text": text}})) {
+                            Ok(v) => {
+                                applied += 1;
+                                v.get("layer").and_then(Value::as_u64)
+                            }
+                            Err(e) => return Some(Err(format!("layer.newText failed: {e}"))),
+                        }
+                    }
+                    mobile_presets::MacroOp::AddNull { name } => {
+                        match bridge.call("engine.execute", json!({"command": "layer.newNull", "params": {"name": name}})) {
+                            Ok(v) => {
+                                applied += 1;
+                                v.get("layer").and_then(Value::as_u64)
+                            }
+                            Err(e) => return Some(Err(format!("layer.newNull failed: {e}"))),
+                        }
+                    }
+                    mobile_presets::MacroOp::ApplyEffect { slot, effect } => {
+                        let Some(Some(lid)) = usize::try_from(slot).ok().and_then(|i| slots.get(i)) else {
+                            return Some(Err(format!("invalid layer handle {slot}")));
+                        };
+                        if let Err(e) = bridge.call("engine.execute", json!({"command": "effect.apply", "params": {"layers": [lid], "effect": effect}})) {
+                            return Some(Err(format!("effect.apply failed: {e}")));
+                        }
+                        applied += 1;
+                        None
+                    }
+                    mobile_presets::MacroOp::SetExpr { slot, path, expr } => {
+                        let Some(Some(lid)) = usize::try_from(slot).ok().and_then(|i| slots.get(i)) else {
+                            return Some(Err(format!("invalid layer handle {slot}")));
+                        };
+                        if let Err(e) = bridge.call("engine.execute", json!({"command": "prop.setExpression", "params": {"layer": lid, "path": path, "expression": expr}})) {
+                            return Some(Err(format!("prop.setExpression failed: {e}")));
+                        }
+                        applied += 1;
+                        None
+                    }
+                    mobile_presets::MacroOp::AddKeyAt { slot, path, offset_s, value_json } => {
+                        let Some(Some(lid)) = usize::try_from(slot).ok().and_then(|i| slots.get(i)) else {
+                            return Some(Err(format!("invalid layer handle {slot}")));
+                        };
+                        let value: Value = match serde_json::from_str(&value_json) {
+                            Ok(v) => v,
+                            Err(e) => return Some(Err(format!("invalid JSON value: {e}"))),
+                        };
+                        if let Err(e) = bridge.call("engine.execute", json!({"command": "prop.addKey", "params": {"layer": lid, "path": path, "time": offset_s.max(0.0), "value": value}})) {
+                            return Some(Err(format!("prop.addKey failed: {e}")));
+                        }
+                        applied += 1;
+                        None
+                    }
+                    mobile_presets::MacroOp::RawExec { cmd, params_json } => {
+                        let params: Value = match serde_json::from_str(&params_json) {
+                            Ok(v) => v,
+                            Err(e) => return Some(Err(format!("invalid JSON params: {e}"))),
+                        };
+                        if let Err(e) = bridge.call("engine.execute", json!({"command": cmd, "params": params})) {
+                            return Some(Err(format!("{cmd} failed: {e}")));
+                        }
+                        applied += 1;
+                        None
+                    }
+                };
+                slots.push(created_id);
+            }
+            Some(Ok(json!({"ok": true, "steps_applied": applied})))
+        }
+        _ => None,
+    });
+
+    let opts = mcp_http::ServerOptions {
+        port,
+        mode: mode.clone(),
+        token: None,
+        require_auth: if mode == mcp_http::McpMode::OnlineHttps { true } else { state.mcp_require_auth },
+        native_lib_dir,
+        data_dir: Some(state.files_dir.clone()),
+        keepalive_flag: Some(state.config_dir.join(".mcp_keepalive")),
+        extra_descriptors: Some(std::sync::Arc::new(extra_mcp_descriptors)),
+        extra_handler: Some(extra_handler),
+    };
+
+    match mcp_http::start_server(server, opts) {
+        Ok(handle) => {
+            let st = handle.status();
+            let msg = match mode {
+                mcp_http::McpMode::Local => format!("Local MCP started: {} ({} tools)", st.local_url, st.tools_count),
+                mcp_http::McpMode::OnlineHttps => format!("Starting HTTPS tunnel over {} ({} tools)…", st.local_url, st.tools_count),
+            };
+            state.mcp_handle = Some(handle);
+            state.set_ok(msg);
+        }
+        Err(e) => state.set_err(format!("MCP start failed: {e}")),
+    }
+}
+
+fn draw_mcp_container(ui: &mut egui::Ui, state: &mut TouchShellState) {
+    let st = state.mcp_handle.as_ref().map(mcp_http::McpServerHandle::status).unwrap_or_default();
+
+    section_header(ui, "SERVER STATUS");
+    let badge_color = if st.public_url.is_some() {
+        Color32::from_rgb(90, 230, 145)
+    } else if st.running {
+        Color32::from_rgb(108, 178, 255)
+    } else {
+        Color32::from_rgb(175, 180, 192)
+    };
+    ui.label(
+        egui::RichText::new(format!("● {} • {} tools • {} reqs", st.state_label, st.tools_count, st.requests_served))
+            .size(12.0)
+            .strong()
+            .color(badge_color),
+    );
+    if let Some(err) = &st.last_error {
+        ui.label(egui::RichText::new(err).size(11.0).color(Color32::from_rgb(255, 145, 145)));
+    }
+
+    section_header(ui, "1-CLICK START / STOP");
+    ui.horizontal_wrapped(|ui| {
+        if pill_button(ui, "Start Local MCP", st.running && st.mode == mcp_http::McpMode::Local).clicked() {
+            start_mcp_server(state, mcp_http::McpMode::Local);
+        }
+        if pill_button(ui, "Start Online HTTPS", st.running && st.mode == mcp_http::McpMode::OnlineHttps).clicked() {
+            start_mcp_server(state, mcp_http::McpMode::OnlineHttps);
+        }
+        if st.running && pill_button(ui, "Stop", false).clicked() {
+            if let Some(h) = state.mcp_handle.take() {
+                h.stop();
+            }
+            state.set_ok("MCP server stopped.");
+        }
+    });
+
+    section_header(ui, "SETTINGS");
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Port:").size(11.5));
+        ui.add(egui::TextEdit::singleline(&mut state.mcp_port_text).desired_width(68.0));
+        ui.checkbox(&mut state.mcp_require_auth, "Bearer Auth (Local)");
+    });
+
+    if st.running {
+        section_header(ui, "ENDPOINTS & 1-TAP COPY");
+        ui.label(egui::RichText::new(format!("Local: {}", st.local_url)).size(11.0).monospace());
+        if let Some(pub_url) = &st.public_url {
+            ui.label(egui::RichText::new(format!("HTTPS: {pub_url}")).size(11.0).monospace().color(Color32::from_rgb(138, 224, 172)));
+        }
+        if st.require_auth && !st.token.is_empty() {
+            ui.label(egui::RichText::new(format!("Token: {}", st.token)).size(10.5).monospace());
+        }
+        let config_dir = state.config_dir.clone();
+        ui.horizontal_wrapped(|ui| {
+            if pill_button(ui, "Copy Local URL", false).clicked() {
+                copy_to_android_clipboard(&config_dir, &st.local_url, state, "Local URL");
+            }
+            if let Some(pub_url) = &st.public_url
+                && pill_button(ui, "Copy HTTPS URL", true).clicked()
+            {
+                copy_to_android_clipboard(&config_dir, pub_url, state, "HTTPS URL");
+            }
+            if st.require_auth
+                && !st.token.is_empty()
+                && pill_button(ui, "Copy Token", false).clicked()
+            {
+                copy_to_android_clipboard(&config_dir, &st.token, state, "Bearer Token");
+            }
+            if pill_button(ui, "Copy MCP Config JSON", false).clicked() {
+                let cfg = st.client_config_json();
+                copy_to_android_clipboard(&config_dir, &cfg, state, "MCP JSON");
+            }
+        });
+    }
+}
+
 /// Renders the active collapsible container card/sheet.
 pub fn draw_container(
     ui: &mut egui::Ui,
@@ -524,6 +856,7 @@ pub fn draw_container(
                     Container::View => "View, Zoom & Workspaces",
                     Container::Presets => "Presets & Rhai Macros",
                     Container::Media => "Media & Velato Lottie",
+                    Container::Mcp => "MCP Server (Local & Online HTTPS)",
                     Container::None => "",
                 };
                 ui.label(egui::RichText::new(title).strong().size(13.5).color(Color32::WHITE));
@@ -541,6 +874,7 @@ pub fn draw_container(
                 Container::View => draw_view_container(ui, app, state),
                 Container::Presets => draw_presets_container(ui, app, state),
                 Container::Media => draw_media_container(ui, imports_dir, app, state),
+                Container::Mcp => draw_mcp_container(ui, state),
                 Container::None => {}
             }
 

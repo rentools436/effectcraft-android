@@ -1,0 +1,20 @@
+[package]
+name = "effectcraft-mcp"
+description = "Standalone EffectCraft MCP server binary (local HTTP, online HTTPS Cloudflare tunnel, or stdio)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "effectcraft-mcp"
+path = "src/main.rs"
+
+[dependencies]
+effectcraft-automation = { workspace = true }
+effectcraft-host = { workspace = true }
+serde_json = { workspace = true }

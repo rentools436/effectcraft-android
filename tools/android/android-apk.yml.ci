@@ -6,6 +6,7 @@ on:
     branches: ["android-port", "main"]
     paths:
       - "apps/effectcraft-android/**"
+      - "apps/effectcraft-mcp/**"
       - "tools/android/**"
       - "crates/engine/src/system/sysinfo.rs"
       - "crates/engine/src/system/logging.rs"
@@ -25,7 +26,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       ANDROID_API_LEVEL: 35
-      ANDROID_BUILD_NUMBER: "4"
+      ANDROID_BUILD_NUMBER: "5"
     steps:
       - uses: actions/checkout@v4
 
@@ -51,6 +52,37 @@ jobs:
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
 
+      - name: Fetch cloudflared-linux-arm64 for 1-click Online HTTPS MCP
+        run: |
+          mkdir -p tools/android/prebuilt/arm64-v8a
+          curl -fsSL -o tools/android/prebuilt/arm64-v8a/libcloudflared.so \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64"
+          chmod 755 tools/android/prebuilt/arm64-v8a/libcloudflared.so
+          ls -lh tools/android/prebuilt/arm64-v8a/libcloudflared.so
+          file tools/android/prebuilt/arm64-v8a/libcloudflared.so
+
+      - name: Build standalone effectcraft-mcp binary (arm64-android)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+        run: |
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC_BIN="$TOOLCHAIN/aarch64-linux-android28-clang"
+          CXX_BIN="$TOOLCHAIN/aarch64-linux-android28-clang++"
+          AR_BIN="$TOOLCHAIN/llvm-ar"
+          env \
+            "CC_aarch64_linux_android=$CC_BIN" \
+            "CXX_aarch64_linux_android=$CXX_BIN" \
+            "AR_aarch64_linux_android=$AR_BIN" \
+            "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_BIN" \
+            "RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384 -C link-arg=-Wl,-z,relro,-z,now -C link-arg=-Wl,-z,noexecstack" \
+            cargo build -p effectcraft-mcp --release --target aarch64-linux-android
+          mkdir -p target/mcp-bin tools/android/prebuilt/arm64-v8a
+          cp target/aarch64-linux-android/release/effectcraft-mcp target/mcp-bin/effectcraft-mcp-aarch64-linux-android
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded target/mcp-bin/effectcraft-mcp-aarch64-linux-android || true
+          cp target/mcp-bin/effectcraft-mcp-aarch64-linux-android tools/android/prebuilt/arm64-v8a/libeffectcraft_mcp.so
+          chmod 755 tools/android/prebuilt/arm64-v8a/libeffectcraft_mcp.so
+          ls -lh target/mcp-bin/ tools/android/prebuilt/arm64-v8a/
+
       - name: Build signed arm64-v8a APK
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
@@ -63,4 +95,11 @@ jobs:
         with:
           name: effectcraft-android-arm64-v8a
           path: target/android/effectcraft-*-arm64-v8a.apk
+          retention-days: 14
+
+      - name: Upload standalone effectcraft-mcp binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: effectcraft-mcp-aarch64-linux-android
+          path: target/mcp-bin/effectcraft-mcp-aarch64-linux-android
           retention-days: 14

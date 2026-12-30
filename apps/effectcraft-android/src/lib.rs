@@ -15,6 +15,7 @@
 mod audio_out;
 #[path = "../../effectcraft/src/launch_guard.rs"]
 mod launch_guard;
+mod mcp_http;
 mod mobile_presets;
 mod touch_shell;
 mod velato_bridge;
@@ -511,7 +512,7 @@ fn run_android(
                     log::warn!("plug-in library: {e}");
                 }
             }
-            session.config = Some(Arc::new(effectcraft_engine::config::DirConfig::new(config_dir)));
+            session.config = Some(Arc::new(effectcraft_engine::config::DirConfig::new(config_dir.clone())));
             session.load_settings();
 
             let recovery = session.begin_recovery();
@@ -544,6 +545,13 @@ fn run_android(
             app.hooks.audio_device = Some(Box::new(audio_out::open));
             app.hooks.audio_devices = Some(Box::new(audio_out::devices));
 
+            let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<effectcraft_ui_egui::ControlRequest>();
+            let ctrl_addr = start_internal_control_bridge(ctrl_tx, cc.egui_ctx.clone());
+            app = app.with_control(ctrl_rx);
+            if let Some(addr) = &ctrl_addr {
+                log::info!("effectcraft-android: internal live control bridge ready at {addr}");
+            }
+
             // Pick up any document staged by an incoming VIEW intent before the first frame.
             PENDING_OPEN_DIRTY.store(true, Ordering::Release);
 
@@ -551,6 +559,7 @@ fn run_android(
                 "effectcraft-android: app created (workspace={}); awaiting first frame",
                 app.ui.workspace
             );
+            let files_dir = config_dir.parent().map(Path::to_path_buf).unwrap_or_else(|| config_dir.clone());
             Ok(Box::new(AndroidAppShell {
                 app,
                 imports_dir,
@@ -558,10 +567,73 @@ fn run_android(
                 drawn: false,
                 last_lifecycle: 0,
                 last_cutout: (0, 0, 0, 0),
-                touch_shell: touch_shell::TouchShellState::default(),
+                touch_shell: touch_shell::TouchShellState::new(files_dir, config_dir, ctrl_addr),
             }))
         }),
     )
+}
+
+/// Internal loopback-only JSON-lines control listener wired directly into `EffectcraftApp::with_control`.
+/// `effectcraft_automation::BridgeClient::new(&addr, SignIn::None)` connects here so 100% of live
+/// UI + engine MCP tools (`screenshot`, `ui_click`, `command_run`, `render_frame`, etc.) work seamlessly.
+fn start_internal_control_bridge(
+    tx: std::sync::mpsc::Sender<effectcraft_ui_egui::ControlRequest>,
+    ctx: egui::Context,
+) -> Option<String> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let addr = listener.local_addr().ok()?.to_string();
+    let _ = std::thread::Builder::new()
+        .name("ec-ctrl-bridge".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let tx = tx.clone();
+                let ctx = ctx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("ec-ctrl-conn".into())
+                    .spawn(move || serve_internal_control(stream, &tx, &ctx));
+            }
+        });
+    Some(addr)
+}
+
+fn serve_internal_control(
+    mut stream: std::net::TcpStream,
+    tx: &std::sync::mpsc::Sender<effectcraft_ui_egui::ControlRequest>,
+    ctx: &egui::Context,
+) {
+    use std::io::{BufRead, BufReader};
+    let Ok(read_stream) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(read_stream);
+    let mut line = String::new();
+    while let Ok(n) = reader.read_line(&mut line) {
+        if n == 0 {
+            break;
+        }
+        let msg: serde_json::Value = match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(stream, "{}", json!({"ok": false, "error": format!("bad json: {e}")}));
+                line.clear();
+                continue;
+            }
+        };
+        line.clear();
+        let method = msg.get("method").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+        let (req, rx) = effectcraft_ui_egui::ControlRequest::new(method, params);
+        let abandoned = req.abandoned.clone();
+        if tx.send(req).is_err() {
+            break;
+        }
+        ctx.request_repaint();
+        let reply = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|_| {
+            abandoned.store(true, Ordering::SeqCst);
+            json!({"ok": false, "error": "timeout"})
+        });
+        if writeln!(stream, "{reply}").is_err() || stream.flush().is_err() {
+            break;
+        }
+    }
 }
 
 struct AndroidAppShell {

@@ -69,7 +69,7 @@ set_expr(lid, "transform/scale", "let p = 100 + Math.sin(time * 2.4) * 4; [p, p,
     },
 ];
 
-enum MacroOp {
+pub enum MacroOp {
     EnsureLayer { name: String },
     AddText { text: String },
     AddNull { name: String },
@@ -86,7 +86,7 @@ fn push_slot(ops: &Rc<RefCell<Vec<MacroOp>>>, op: MacroOp) -> i64 {
     idx
 }
 
-fn record_script(script: &str) -> Result<Vec<MacroOp>, String> {
+pub fn record_script(script: &str) -> Result<Vec<MacroOp>, String> {
     let ops: Rc<RefCell<Vec<MacroOp>>> = Rc::new(RefCell::new(Vec::new()));
     let mut engine = rhai::Engine::new();
     engine.set_max_operations(MAX_RHAI_OPS);

@@ -92,8 +92,8 @@ API_LEVEL=28
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 CORE_VERSION="${VERSION%%[-+]*}"
 IFS='.' read -r V_MAJ V_MIN V_PAT <<< "${CORE_VERSION:-0.27.1}"
-BUILD_NUM="${ANDROID_BUILD_NUMBER:-4}"
-VERSION_CODE="${ANDROID_VERSION_CODE:-$(( ${V_MAJ:-0} * 10000000 + ${V_MIN:-0} * 100000 + ${V_PAT:-0} * 1000 + ${BUILD_NUM:-4} ))}"
+BUILD_NUM="${ANDROID_BUILD_NUMBER:-5}"
+VERSION_CODE="${ANDROID_VERSION_CODE:-$(( ${V_MAJ:-0} * 10000000 + ${V_MIN:-0} * 100000 + ${V_PAT:-0} * 1000 + ${BUILD_NUM:-5} ))}"
 echo "==> EffectCraft Android version: $VERSION (versionCode=$VERSION_CODE)"
 
 OUT="$ROOT/target/android"
@@ -160,6 +160,19 @@ for ABI in "${ABIS[@]}"; do
     if "$TOOLCHAIN/llvm-readelf" -d "$STAGE/apk/lib/$ABI/libeffectcraft_android.so" | grep -q "libc++_shared.so"; then
         CXX_SHARED="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/sysroot/usr/lib/$SYSROOT_TRIPLE/libc++_shared.so"
         cp "$CXX_SHARED" "$STAGE/apk/lib/$ABI/libc++_shared.so"
+    fi
+
+    # Bundle prebuilt helper executables (`libcloudflared.so`, `libeffectcraft_mcp.so`) so
+    # Android extracts them into nativeLibraryDir with +x exec permission (SELinux compliant).
+    PREBUILT_DIR="$ROOT/tools/android/prebuilt/$ABI"
+    if [ -d "$PREBUILT_DIR" ]; then
+        for helper in "$PREBUILT_DIR"/*.so; do
+            if [ -f "$helper" ]; then
+                echo "==> Bundling helper: $(basename "$helper")"
+                cp "$helper" "$STAGE/apk/lib/$ABI/"
+                chmod 755 "$STAGE/apk/lib/$ABI/$(basename "$helper")"
+            fi
+        done
     fi
 done
 

@@ -4,9 +4,12 @@ import android.Manifest;
 import android.app.AlertDialog;
 import android.app.NativeActivity;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.widget.Toast;
 import android.database.Cursor;
 import android.graphics.Insets;
 import android.net.Uri;
@@ -60,6 +63,7 @@ public class EffectCraftActivity extends NativeActivity {
     private static final long MAX_IMPORT_BYTES = 512L * 1024L * 1024L;
     private static final long PICK_POLL_INTERVAL_MS = 250L;
 
+    private boolean mcpServiceRunning = false;
     private final Handler pickPollHandler = new Handler(Looper.getMainLooper());
     private final Runnable pickPollRunnable = new Runnable() {
         @Override
@@ -74,12 +78,56 @@ public class EffectCraftActivity extends NativeActivity {
                     req.delete();
                     openGalleryPicker();
                 }
+                File configDir = new File(getFilesDir(), "config");
+                File keepFlag = new File(configDir, ".mcp_keepalive");
+                boolean wantService = keepFlag.exists();
+                if (wantService != mcpServiceRunning) {
+                    mcpServiceRunning = wantService;
+                    Intent svc = new Intent(EffectCraftActivity.this, McpKeepAliveService.class);
+                    if (wantService) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            startForegroundService(svc);
+                        } else {
+                            startService(svc);
+                        }
+                    } else {
+                        stopService(svc);
+                    }
+                }
+                File copyFile = new File(configDir, ".mcp_copy");
+                if (copyFile.exists()) {
+                    byte[] raw = readAllBytes(copyFile);
+                    //noinspection ResultOfMethodCallIgnored
+                    copyFile.delete();
+                    if (raw != null && raw.length > 0) {
+                        String text = new String(raw, StandardCharsets.UTF_8);
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText("EffectCraft MCP", text));
+                            Toast.makeText(EffectCraftActivity.this, "Copied to clipboard", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                }
             } catch (Throwable t) {
-                Log.w(TAG, "pick media poll failed", t);
+                Log.w(TAG, "background poll failed", t);
             }
             pickPollHandler.postDelayed(this, PICK_POLL_INTERVAL_MS);
         }
     };
+
+    private static byte[] readAllBytes(File file) {
+        try (InputStream in = new BufferedInputStream(new java.io.FileInputStream(file))) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        } catch (IOException e) {
+            return null;
+        }
+    }
 
     private static volatile boolean nativeLibLoaded = false;
     private static final AtomicReference<WeakReference<EffectCraftActivity>> currentActivity =
@@ -173,6 +221,21 @@ public class EffectCraftActivity extends NativeActivity {
             installCutoutListener();
         } catch (Throwable t) {
             Log.w(TAG, "installCutoutListener failed", t);
+        }
+        try {
+            File configDir = new File(getFilesDir(), "config");
+            if (!configDir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                configDir.mkdirs();
+            }
+            String libDir = getApplicationInfo().nativeLibraryDir;
+            if (libDir != null && !libDir.isEmpty()) {
+                try (OutputStream out = new FileOutputStream(new File(configDir, "native_lib_dir.txt"))) {
+                    out.write(libDir.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "failed to record nativeLibraryDir", t);
         }
         try {
             requestGalleryPermissionsIfNeeded();
