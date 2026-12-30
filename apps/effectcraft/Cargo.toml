@@ -36,7 +36,7 @@ chrono = { workspace = true }
 # The launch-profile refusal and the nightly Windows identity (src/process_identity.rs).
 thiserror = { workspace = true }
 # MIT; safe process handles and target-only memory observation for the crash helper.
-sysinfo = { version = "=0.37.2", default-features = false, features = ["system"] }
+sysinfo = { version = "=0.39.6", default-features = false, features = ["system"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 rfd = { workspace = true }
