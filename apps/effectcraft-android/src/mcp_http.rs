@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -865,6 +865,156 @@ pub fn extract_trycloudflare_url(line: &str) -> Option<String> {
     None
 }
 
+fn pick_android_ssl_cert_dir() -> Option<&'static str> {
+    for dir in ["/system/etc/security/cacerts", "/apex/com.android.conscrypt/cacerts"] {
+        if Path::new(dir).is_dir() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Parses a single RFC 1035 DNS question packet into `(domain, qtype, qclass, question_end_offset)`.
+fn parse_dns_question(pkt: &[u8]) -> Option<(String, u16, u16, usize)> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut off = 12usize;
+    let mut domain = String::new();
+    loop {
+        let len = usize::from(*pkt.get(off)?);
+        off += 1;
+        if len == 0 {
+            break;
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let end = off.checked_add(len)?;
+        let label = std::str::from_utf8(pkt.get(off..end)?).ok()?;
+        if !domain.is_empty() {
+            domain.push('.');
+        }
+        domain.push_str(label);
+        off = end;
+        if domain.len() > 253 {
+            return None;
+        }
+    }
+    let qtype = u16::from_be_bytes([*pkt.get(off)?, *pkt.get(off + 1)?]);
+    let qclass = u16::from_be_bytes([*pkt.get(off + 2)?, *pkt.get(off + 3)?]);
+    let q_end = off.checked_add(4)?;
+    if domain.is_empty() {
+        return None;
+    }
+    Some((domain, qtype, qclass, q_end))
+}
+
+fn build_dns_response(query: &[u8], q_end: usize, qtype: u16, ips: &[IpAddr]) -> Vec<u8> {
+    let count = ips.len().min(16);
+    let mut out = Vec::with_capacity(q_end + count * 28);
+    out.extend_from_slice(&query[0..2]);
+    // QR=1, RD=1, RA=1, RCODE=0 (NOERROR)
+    out.extend_from_slice(&[0x81, 0x80]);
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&(count as u16).to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&query[12..q_end]);
+    for ip in ips.iter().take(count) {
+        // Name compression pointer to offset 12 (the question QNAME).
+        out.extend_from_slice(&[0xC0, 0x0C]);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes()); // IN
+        out.extend_from_slice(&60u32.to_be_bytes()); // TTL 60s
+        match ip {
+            IpAddr::V4(v4) => {
+                out.extend_from_slice(&4u16.to_be_bytes());
+                out.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                out.extend_from_slice(&16u16.to_be_bytes());
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+    }
+    out
+}
+
+fn forward_dns_udp(query: &[u8]) -> Option<Vec<u8>> {
+    for upstream in ["1.1.1.1:53", "8.8.8.8:53"] {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { continue };
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(1800)));
+        let _ = sock.set_write_timeout(Some(Duration::from_millis(1800)));
+        if sock.send_to(query, upstream).is_err() {
+            continue;
+        }
+        let mut resp = [0u8; 1500];
+        if let Ok((n, _)) = sock.recv_from(&mut resp)
+            && n >= 12
+            && resp[0..2] == query[0..2]
+        {
+            return Some(resp[..n].to_vec());
+        }
+    }
+    None
+}
+
+/// Starts a loopback UDP DNS relay backed by Android's native Bionic `getaddrinfo()` (`netd`).
+/// Solves missing `/etc/resolv.conf` inside unrooted Android app sandboxes without root or VPNs.
+fn start_dns_relay(shared: Arc<SharedState>) -> Option<u16> {
+    let sock = UdpSocket::bind("127.0.0.1:0").ok()?;
+    let port = sock.local_addr().ok()?.port();
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+
+    thread::Builder::new()
+        .name("ec-mcp-dns".into())
+        .spawn(move || {
+            let mut buf = [0u8; 1500];
+            while shared.running.load(Ordering::Acquire) {
+                let Ok((n, peer)) = sock.recv_from(&mut buf) else {
+                    continue;
+                };
+                let pkt = &buf[..n];
+                let Some((domain, qtype, _qclass, q_end)) = parse_dns_question(pkt) else {
+                    continue;
+                };
+                let resp = if qtype == 1 || qtype == 28 {
+                    match (domain.as_str(), 0u16).to_socket_addrs() {
+                        Ok(addrs) => {
+                            let mut ips = Vec::new();
+                            for sa in addrs {
+                                let ip = sa.ip();
+                                let want = matches!(
+                                    (qtype, ip),
+                                    (1, IpAddr::V4(_)) | (28, IpAddr::V6(_))
+                                );
+                                if want && !ips.contains(&ip) {
+                                    ips.push(ip);
+                                }
+                            }
+                            build_dns_response(pkt, q_end, qtype, &ips)
+                        }
+                        Err(_) => forward_dns_udp(pkt)
+                            .unwrap_or_else(|| build_dns_response(pkt, q_end, qtype, &[])),
+                    }
+                } else {
+                    // For SRV / other queries, relay to public DNS or return empty NOERROR
+                    // so cloudflared falls back cleanly to its built-in DoT (1.1.1.1:853) lookup.
+                    forward_dns_udp(pkt)
+                        .unwrap_or_else(|| build_dns_response(pkt, q_end, qtype, &[]))
+                };
+                let _ = sock.send_to(&resp, peer);
+            }
+        })
+        .ok()?;
+    Some(port)
+}
+
 fn run_tunnel_worker(
     shared: Arc<SharedState>,
     port: u16,
@@ -897,9 +1047,26 @@ fn run_tunnel_worker(
         }
     };
 
-    let mut child = match Command::new(&binary)
-        .env_remove("LD_LIBRARY_PATH")
-        .args(["tunnel", "--no-autoupdate", "--protocol", "http2", "--url"])
+    let dns_port = start_dns_relay(Arc::clone(&shared));
+    let mut cmd = Command::new(&binary);
+    cmd.env_remove("LD_LIBRARY_PATH");
+    if let Some(dp) = dns_port {
+        cmd.env("EC_DNS_SERVERS", format!("127.0.0.1:{dp}"));
+        cmd.env("EC_FORCE_DNS", "1");
+    }
+    if let Some(cert_dir) = pick_android_ssl_cert_dir() {
+        cmd.env("SSL_CERT_DIR", cert_dir);
+    }
+    let mut child = match cmd
+        .args([
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            "http2",
+            "--edge-ip-version",
+            "4",
+            "--url",
+        ])
         .arg(format!("http://127.0.0.1:{port}"))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -917,6 +1084,7 @@ fn run_tunnel_worker(
     let stderr = child.stderr.take();
     *shared.tunnel_child.lock().unwrap_or_else(PoisonError::into_inner) = Some(child);
     let mut last_line = String::new();
+    let mut err_hint = String::new();
 
     if let Some(err_stream) = stderr {
         let reader = BufReader::new(err_stream);
@@ -924,29 +1092,44 @@ fn run_tunnel_worker(
             if !shared.running.load(Ordering::Acquire) {
                 break;
             }
-            if !line.trim().is_empty() {
-                last_line = line.trim().to_owned();
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                last_line = trimmed.to_owned();
+                if trimmed.contains(" ERR ") || trimmed.contains("failed to ") {
+                    err_hint = trimmed.to_owned();
+                }
             }
             if let Some(base_url) = extract_trycloudflare_url(&line) {
                 let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
                 st.public_base_url = Some(base_url.clone());
                 st.public_url = Some(format!("{base_url}/mcp"));
-                st.state_label = "Online HTTPS Ready".to_owned();
+                if st.state_label != "Online HTTPS Ready" {
+                    st.state_label = "HTTPS Tunnel Connecting…".to_owned();
+                }
                 st.last_error = None;
+            }
+            if line.contains("Registered tunnel connection") {
+                let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.public_base_url.is_some() {
+                    st.state_label = "Online HTTPS Ready".to_owned();
+                    st.last_error = None;
+                }
             }
         }
     }
 
     if shared.running.load(Ordering::Acquire) {
         let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
-        if st.public_base_url.is_none() && st.last_error.is_none() {
-            st.state_label = "Local Ready (Tunnel Exited)".to_owned();
-            let detail = if last_line.is_empty() {
-                "cloudflared exited before assigning an HTTPS URL".to_owned()
-            } else {
-                format!("cloudflared exited: {last_line}")
-            };
-            st.last_error = Some(detail);
-        }
+        st.public_base_url = None;
+        st.public_url = None;
+        st.state_label = "Local Ready (Tunnel Exited)".to_owned();
+        let reason = if !err_hint.is_empty() {
+            err_hint
+        } else if !last_line.is_empty() {
+            last_line
+        } else {
+            "cloudflared exited unexpectedly".to_owned()
+        };
+        st.last_error = Some(format!("cloudflared exited: {reason}"));
     }
 }
