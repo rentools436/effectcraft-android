@@ -29,7 +29,8 @@ fn print_help() {
          Options:\n\
            --local                 Start local HTTP MCP server on http://127.0.0.1:<port>/mcp (default)\n\
            --online                Start local server + instant public HTTPS tunnel\n\
-           --provider <name>       Online provider: auto (default), pinggy, localhost-run, serveo, cf-quick, cf-named\n\
+           --provider <name>       Online provider: cloud-relay (default), auto, pinggy, localhost-run, serveo, cf-quick, cf-named\n\
+           --relay-url <url>       Cloudflare Workers relay base URL (default: https://mcp.effectcraft-mcp.workers.dev)\n\
            --tunnel-token <tok>    Optional token for Pinggy Pro or Cloudflare Named Tunnel\n\
            --public-url <url>      Public HTTPS domain for cf-named (e.g. https://mcp.example.com)\n\
            --subdomain <name>      Optional custom subdomain for Serveo\n\
@@ -56,7 +57,8 @@ fn build_backend(bridge: Option<&str>) -> Result<Backend, String> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mode = mcp_http::McpMode::Local;
-    let mut provider = mcp_http::TunnelProvider::Auto;
+    let mut provider = mcp_http::TunnelProvider::CloudRelay;
+    let mut relay_url = mcp_http::DEFAULT_CLOUD_RELAY_URL.to_owned();
     let mut tunnel_token = String::new();
     let mut public_url_override = String::new();
     let mut subdomain = String::new();
@@ -89,6 +91,14 @@ fn main() {
                     }
                 };
                 mode = mcp_http::McpMode::OnlineHttps;
+            }
+            "--relay-url" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --relay-url requires a URL");
+                    std::process::exit(2);
+                };
+                relay_url = val.clone();
             }
             "--tunnel-token" => {
                 i += 1;
@@ -165,6 +175,15 @@ fn main() {
     }
 
     let data_dir = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".effectcraft-mcp"));
+    let final_token = token.or_else(|| {
+        if mode == mcp_http::McpMode::OnlineHttps
+            && matches!(provider, mcp_http::TunnelProvider::CloudRelay | mcp_http::TunnelProvider::Auto)
+        {
+            data_dir.as_deref().map(mcp_http::load_or_create_persistent_token)
+        } else {
+            None
+        }
+    });
     let handle = match mcp_http::start_server(
         server,
         mcp_http::ServerOptions {
@@ -172,11 +191,12 @@ fn main() {
             mode: mode.clone(),
             tunnel: mcp_http::TunnelConfig {
                 provider: Some(provider),
+                relay_url,
                 tunnel_token,
                 public_url_override,
                 subdomain,
             },
-            token,
+            token: final_token,
             require_auth,
             native_lib_dir: None,
             data_dir,

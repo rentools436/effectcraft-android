@@ -54,6 +54,7 @@ pub struct TouchShellState {
     pub mcp_port_text: String,
     pub mcp_require_auth: bool,
     pub mcp_provider: mcp_http::TunnelProvider,
+    pub mcp_relay_url: String,
     pub mcp_tunnel_token: String,
     pub mcp_public_domain: String,
     pub mcp_subdomain: String,
@@ -75,7 +76,8 @@ impl TouchShellState {
             ctrl_addr,
             mcp_port_text: mcp_http::DEFAULT_MCP_PORT.to_string(),
             mcp_require_auth: true,
-            mcp_provider: mcp_http::TunnelProvider::Auto,
+            mcp_provider: mcp_http::TunnelProvider::CloudRelay,
+            mcp_relay_url: mcp_http::DEFAULT_CLOUD_RELAY_URL.to_owned(),
             mcp_tunnel_token: String::new(),
             mcp_public_domain: String::new(),
             mcp_subdomain: String::new(),
@@ -728,16 +730,26 @@ fn start_mcp_server(state: &mut TouchShellState, mode: mcp_http::McpMode) {
         _ => None,
     });
 
+    let persistent_token = if matches!(
+        state.mcp_provider,
+        mcp_http::TunnelProvider::CloudRelay | mcp_http::TunnelProvider::Auto
+    ) {
+        Some(mcp_http::load_or_create_persistent_token(&state.config_dir))
+    } else {
+        None
+    };
+
     let opts = mcp_http::ServerOptions {
         port,
         mode: mode.clone(),
         tunnel: mcp_http::TunnelConfig {
             provider: Some(state.mcp_provider),
+            relay_url: state.mcp_relay_url.trim().to_owned(),
             tunnel_token: state.mcp_tunnel_token.trim().to_owned(),
             public_url_override: state.mcp_public_domain.trim().to_owned(),
             subdomain: state.mcp_subdomain.trim().to_owned(),
         },
-        token: None,
+        token: persistent_token,
         require_auth: state.mcp_require_auth,
         native_lib_dir,
         data_dir: Some(state.files_dir.clone()),
@@ -795,9 +807,24 @@ fn draw_mcp_container(ui: &mut egui::Ui, state: &mut TouchShellState) {
         }
     });
     match state.mcp_provider {
+        mcp_http::TunnelProvider::CloudRelay => {
+            ui.label(
+                egui::RichText::new("Permanent HTTPS URL on Cloudflare Workers + DO (100k req/day free, instant DNS, never expires).")
+                    .size(10.0)
+                    .color(Color32::from_rgb(138, 224, 172)),
+            );
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Relay:").size(11.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.mcp_relay_url)
+                        .hint_text(mcp_http::DEFAULT_CLOUD_RELAY_URL)
+                        .desired_width(175.0),
+                );
+            });
+        }
         mcp_http::TunnelProvider::Auto => {
             ui.label(
-                egui::RichText::new("Tries Pinggy → localhost.run → Serveo → CF Quick automatically.")
+                egui::RichText::new("Tries Cloud Relay → Pinggy → localhost.run → Serveo → CF Quick automatically.")
                     .size(10.0)
                     .color(Color32::from_rgb(165, 175, 195)),
             );

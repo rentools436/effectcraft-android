@@ -28,6 +28,8 @@ use effectcraft_automation::{McpServer, tools};
 use serde_json::{Value, json};
 
 pub const DEFAULT_MCP_PORT: u16 = 9877;
+/// Permanent Cloudflare Workers + Durable Objects MCP relay (100k req/day free, Hibernatable WebSockets).
+pub const DEFAULT_CLOUD_RELAY_URL: &str = "https://mcp.effectcraft-mcp.workers.dev";
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const CLOUDFLARED_ARM64_URL: &str =
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64";
@@ -55,7 +57,9 @@ impl McpMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TunnelProvider {
-    /// Tries Pinggy -> localhost.run -> Serveo -> Cloudflare Quick automatically.
+    /// Permanent Cloudflare Workers + Durable Objects WebSocket relay (`mcp.effectcraft-mcp.workers.dev`).
+    CloudRelay,
+    /// Tries Cloud Relay -> Pinggy -> localhost.run -> Serveo -> Cloudflare Quick automatically.
     Auto,
     /// Pinggy (`a.pinggy.io:443`) — zero account, instant (3–6s), verified HTTP 200 JSON-RPC.
     Pinggy,
@@ -70,7 +74,8 @@ pub enum TunnelProvider {
 }
 
 impl TunnelProvider {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
+        Self::CloudRelay,
         Self::Auto,
         Self::Pinggy,
         Self::LocalhostRun,
@@ -81,6 +86,7 @@ impl TunnelProvider {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::CloudRelay => "cloud-relay",
             Self::Auto => "auto",
             Self::Pinggy => "pinggy",
             Self::LocalhostRun => "localhost-run",
@@ -92,6 +98,7 @@ impl TunnelProvider {
 
     pub fn short_label(self) -> &'static str {
         match self {
+            Self::CloudRelay => "Cloud Relay",
             Self::Auto => "Auto",
             Self::Pinggy => "Pinggy",
             Self::LocalhostRun => "localhost.run",
@@ -103,7 +110,8 @@ impl TunnelProvider {
 
     pub fn button_label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto (Best)",
+            Self::CloudRelay => "☁ Cloud Relay ★",
+            Self::Auto => "Auto",
             Self::Pinggy => "Pinggy ⚡",
             Self::LocalhostRun => "localhost.run",
             Self::Serveo => "Serveo",
@@ -114,6 +122,7 @@ impl TunnelProvider {
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "cloud-relay" | "relay" | "cloud" | "workers" => Some(Self::CloudRelay),
             "auto" => Some(Self::Auto),
             "pinggy" => Some(Self::Pinggy),
             "localhost-run" | "localhostrun" | "lhr" => Some(Self::LocalhostRun),
@@ -149,7 +158,7 @@ impl Default for McpStatus {
         Self {
             running: false,
             mode: McpMode::Local,
-            provider: TunnelProvider::Auto,
+            provider: TunnelProvider::CloudRelay,
             active_provider: None,
             port: DEFAULT_MCP_PORT,
             token: String::new(),
@@ -167,11 +176,14 @@ impl Default for McpStatus {
 }
 
 impl McpStatus {
-    /// One-paste endpoint URL (includes secret path token when auth is enabled, so remote AI UIs
-    /// like Google Gemini / Claude / ChatGPT connect with a single pasted URL!).
+    /// One-paste endpoint URL (includes secret path token when auth is enabled OR when using
+    /// the shared multi-tenant Cloud Relay, so Gemini / Claude / ChatGPT connect with ONE URL).
     pub fn best_paste_url(&self) -> String {
         if let Some(base) = &self.public_base_url {
-            if self.require_auth && !self.token.is_empty() {
+            let needs_token = (self.require_auth
+                || self.active_provider.as_deref() == Some("Cloud Relay"))
+                && !self.token.is_empty();
+            if needs_token {
                 format!("{base}/mcp/{}", self.token)
             } else {
                 format!("{base}/mcp")
@@ -280,6 +292,7 @@ impl Drop for McpServerHandle {
 #[derive(Clone, Debug, Default)]
 pub struct TunnelConfig {
     pub provider: Option<TunnelProvider>,
+    pub relay_url: String,
     pub tunnel_token: String,
     pub public_url_override: String,
     pub subdomain: String,
@@ -297,6 +310,22 @@ pub struct ServerOptions {
     pub preload_catalog: bool,
     pub extra_descriptors: Option<ExtraDescriptorsFn>,
     pub extra_handler: Option<ExtraToolsFn>,
+}
+
+/// Loads a persistent token from `<dir>/cloud_token.txt` (creating one on first run)
+/// so the user's permanent Cloud Relay HTTPS URL never changes across app restarts.
+pub fn load_or_create_persistent_token(dir: &Path) -> String {
+    let path = dir.join("cloud_token.txt");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 16 {
+            return trimmed.to_owned();
+        }
+    }
+    let tok = generate_token();
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(&path, tok.as_bytes());
+    tok
 }
 
 /// Generates a strong random token using `/dev/urandom` with zero extra crate deps.
@@ -426,7 +455,7 @@ pub fn start_server(mut server: McpServer, opts: ServerOptions) -> Result<McpSer
     let extra_count = opts.extra_descriptors.as_ref().map_or(0, |f| f().len());
     let tools_count = tools::available(true).count() + extra_count + engine_commands_count;
 
-    let provider = opts.tunnel.provider.unwrap_or(TunnelProvider::Auto);
+    let provider = opts.tunnel.provider.unwrap_or(TunnelProvider::CloudRelay);
     let initial_label = match opts.mode {
         McpMode::Local => "Local MCP Ready".to_owned(),
         McpMode::OnlineHttps => format!("Connecting via {}…", provider.short_label()),
@@ -1020,7 +1049,7 @@ pub fn extract_provider_url(line: &str, provider: TunnelProvider) -> Option<Stri
                         .is_some_and(|sub| !sub.is_empty() && !matches!(sub, "console" | "www" | "docs" | "api"))
                 })
             }
-            TunnelProvider::Auto | TunnelProvider::CloudflareNamed => false,
+            TunnelProvider::CloudRelay | TunnelProvider::Auto | TunnelProvider::CloudflareNamed => false,
         };
         if matched {
             return Some(format!("https://{host}"));
@@ -1235,6 +1264,17 @@ struct AttemptEnv<'a> {
     allow_fallback: bool,
 }
 
+fn http_to_ws_base(raw: &str) -> String {
+    let base = normalize_https_base(raw).unwrap_or_else(|| DEFAULT_CLOUD_RELAY_URL.to_owned());
+    if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        format!("wss://{base}")
+    }
+}
+
 fn run_single_provider(
     shared: &Arc<SharedState>,
     provider: TunnelProvider,
@@ -1252,7 +1292,37 @@ fn run_single_provider(
         st.last_error = None;
     }
 
+    let mut relay_public_base: Option<String> = None;
     let mut cmd = match provider {
+        TunnelProvider::CloudRelay => {
+            let Some(bin) = locate_ectunnel(native_lib_dir, data_dir) else {
+                return AttemptOutcome::Failed("ectunnel helper binary not found".to_owned());
+            };
+            let (tok, require_auth) = {
+                let st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+                (st.token.clone(), st.require_auth)
+            };
+            let base_raw = if cfg.relay_url.trim().is_empty() {
+                DEFAULT_CLOUD_RELAY_URL
+            } else {
+                cfg.relay_url.trim()
+            };
+            let pub_base = normalize_https_base(base_raw)
+                .unwrap_or_else(|| DEFAULT_CLOUD_RELAY_URL.to_owned());
+            let ws_url = format!("{}/relay/{tok}", http_to_ws_base(base_raw));
+            relay_public_base = Some(pub_base);
+
+            let mut c = Command::new(&bin);
+            configure_android_env(&mut c, dns_port);
+            c.args(["--provider", "cloud-relay", "--relay-url"])
+                .arg(ws_url)
+                .args(["--local"])
+                .arg(format!("127.0.0.1:{port}"));
+            if require_auth && !tok.is_empty() {
+                c.args(["--local-token", &tok]);
+            }
+            c
+        }
         TunnelProvider::Pinggy | TunnelProvider::LocalhostRun | TunnelProvider::Serveo => {
             let Some(bin) = locate_ectunnel(native_lib_dir, data_dir) else {
                 return AttemptOutcome::Failed("ectunnel helper binary not found".to_owned());
@@ -1400,6 +1470,24 @@ fn run_single_provider(
                     }
                     st.last_error = None;
                 }
+                if line.contains("ECTUNNEL_RELAY_CONNECTED")
+                    && let Some(base) = &relay_public_base
+                {
+                    got_url = true;
+                    let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.public_base_url = Some(base.clone());
+                    st.public_url = Some(format!("{base}/mcp"));
+                    st.active_provider = Some(provider.short_label().to_owned());
+                    st.state_label = "Online HTTPS Ready (Cloud Relay)".to_owned();
+                    st.last_error = None;
+                }
+                if line.contains("ECTUNNEL_RELAY_RETRY") {
+                    let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !got_url {
+                        st.state_label = "Cloud Relay Reconnecting…".to_owned();
+                        st.last_error = Some(trimmed.to_owned());
+                    }
+                }
                 if line.contains("Registered tunnel connection") {
                     got_url = true;
                     let mut st = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1435,9 +1523,10 @@ fn run_tunnel_worker(
     data_dir: Option<PathBuf>,
 ) {
     let dns_port = start_dns_relay(Arc::clone(&shared));
-    let requested = cfg.provider.unwrap_or(TunnelProvider::Auto);
+    let requested = cfg.provider.unwrap_or(TunnelProvider::CloudRelay);
     let plan: Vec<TunnelProvider> = match requested {
         TunnelProvider::Auto => vec![
+            TunnelProvider::CloudRelay,
             TunnelProvider::Pinggy,
             TunnelProvider::LocalhostRun,
             TunnelProvider::Serveo,

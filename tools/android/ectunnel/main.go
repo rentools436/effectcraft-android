@@ -221,10 +221,11 @@ func dialAndServe(ctx context.Context, spec targetSpec, localAddr string, signer
 
 	fmt.Printf("ECTUNNEL_CONNECTED host=%s addr=%s\n", spec.addr, ln.Addr().String())
 
-	// Open session to receive assigned HTTPS URL banner from Pinggy / localhost.run / Serveo.
+	// Open session with stdin kept open so Pinggy / localhost.run / Serveo immediately emit URL banners.
 	session, err := client.NewSession()
 	if err == nil {
 		defer session.Close()
+		_, _ = session.StdinPipe()
 		if stdout, err := session.StdoutPipe(); err == nil {
 			go emitLines("", stdout)
 		}
@@ -274,14 +275,31 @@ func dialAndServe(ctx context.Context, spec targetSpec, localAddr string, signer
 }
 
 func main() {
-	provider := flag.String("provider", "pinggy", "Tunnel provider: pinggy, localhost-run, serveo, custom")
+	provider := flag.String("provider", "cloud-relay", "Tunnel provider: cloud-relay, pinggy, localhost-run, serveo, custom")
 	localAddr := flag.String("local", "127.0.0.1:9877", "Local TCP address to forward to")
+	localToken := flag.String("local-token", "", "Local MCP Bearer token (used by cloud-relay)")
+	relayURL := flag.String("relay-url", "", "WebSocket relay URL (wss://.../relay/<token>) for cloud-relay")
 	token := flag.String("token", "", "Optional provider token (e.g. Pinggy Pro)")
 	subdomain := flag.String("subdomain", "", "Optional custom subdomain (Serveo / custom)")
 	customHost := flag.String("host", "", "SSH host:port for custom provider")
 	customUser := flag.String("user", "nokey", "SSH username for custom provider")
 	remotePort := flag.Int("remote-port", 80, "Remote listen port for custom provider")
 	flag.Parse()
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	if strings.EqualFold(strings.TrimSpace(*provider), "cloud-relay") {
+		if strings.TrimSpace(*relayURL) == "" {
+			fmt.Fprintln(os.Stderr, "ectunnel error: --provider cloud-relay requires --relay-url wss://.../relay/<token>")
+			os.Exit(2)
+		}
+		if err := runCloudRelay(ctx, strings.TrimSpace(*relayURL), *localAddr, *localToken); err != nil {
+			fmt.Fprintf(os.Stderr, "ectunnel failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	targets, err := buildTargets(*provider, *token, *subdomain, *customHost, *customUser, *remotePort)
 	if err != nil {
@@ -290,8 +308,6 @@ func main() {
 	}
 
 	signer, _ := makeSigner()
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
 
 	var lastErr error
 	for _, spec := range targets {
