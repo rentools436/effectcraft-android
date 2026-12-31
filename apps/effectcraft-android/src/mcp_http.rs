@@ -808,8 +808,9 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) {
         }
     };
 
+    let want_full = extract_query_param(target, "full") == Some("1");
     shared.requests.fetch_add(1, Ordering::Relaxed);
-    match dispatch_rpc(&shared, &msg) {
+    match dispatch_rpc(&shared, &msg, want_full) {
         Some(reply) => write_http(
             &mut stream,
             "200 OK",
@@ -821,17 +822,17 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) {
     }
 }
 
-fn dispatch_rpc(shared: &SharedState, msg: &Value) -> Option<Value> {
+fn dispatch_rpc(shared: &SharedState, msg: &Value, want_full: bool) -> Option<Value> {
     if let Some(arr) = msg.as_array() {
         let mut replies = Vec::new();
         for item in arr {
-            if let Some(r) = dispatch_single(shared, item) {
+            if let Some(r) = dispatch_single(shared, item, want_full) {
                 replies.push(r);
             }
         }
         return if replies.is_empty() { None } else { Some(Value::Array(replies)) };
     }
-    dispatch_single(shared, msg)
+    dispatch_single(shared, msg, want_full)
 }
 
 fn ensure_catalog_loaded(shared: &SharedState) {
@@ -853,7 +854,17 @@ fn ensure_catalog_loaded(shared: &SharedState) {
     }
 }
 
-fn dispatch_single(shared: &SharedState, msg: &Value) -> Option<Value> {
+fn trim_tool_desc(tool: &mut Value) {
+    if let Some(desc) = tool.get_mut("description")
+        && let Some(s) = desc.as_str()
+        && s.len() > 260
+    {
+        let cut = s.floor_char_boundary(257);
+        *desc = Value::String(format!("{}...", &s[..cut]));
+    }
+}
+
+fn dispatch_single(shared: &SharedState, msg: &Value, want_full: bool) -> Option<Value> {
     let rpc_method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let id = msg.get("id").cloned();
 
@@ -906,15 +917,24 @@ fn dispatch_single(shared: &SharedState, msg: &Value) -> Option<Value> {
 
     let mut reply = shared.server.lock().unwrap_or_else(PoisonError::into_inner).handle(msg)?;
 
-    // Append host extra tools + all 771+ real engine command tools onto `tools/list`.
+    // Default compact mode (~20 KB, ~5K tokens) keeps Gemini/Claude/ChatGPT blazing fast:
+    // curated tools already expose list_commands/describe_command/execute_command/command_run/
+    // command_batch/run_script for 100% unrestricted access to ALL 771+ engine commands.
+    // Pass `?full=1` on `/mcp/<token>?full=1` to expand all 771 flattened `cmd_*` tools.
     if rpc_method == "tools/list"
         && let Some(list) = reply.pointer_mut("/result/tools").and_then(Value::as_array_mut)
     {
         if let Some(extra_fn) = &shared.extra_descriptors {
             list.extend(extra_fn());
         }
-        let cmds = shared.commands.lock().unwrap_or_else(PoisonError::into_inner);
-        list.extend(cmds.descriptors.iter().cloned());
+        if want_full {
+            let cmds = shared.commands.lock().unwrap_or_else(PoisonError::into_inner);
+            list.extend(cmds.descriptors.iter().cloned());
+        } else {
+            for t in list.iter_mut() {
+                trim_tool_desc(t);
+            }
+        }
     }
 
     Some(reply)

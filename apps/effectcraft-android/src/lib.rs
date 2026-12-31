@@ -546,7 +546,12 @@ fn run_android(
             app.hooks.audio_devices = Some(Box::new(audio_out::devices));
 
             let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<effectcraft_ui_egui::ControlRequest>();
-            let ctrl_addr = start_internal_control_bridge(ctrl_tx, cc.egui_ctx.clone());
+            let bg_sync = Arc::new(Mutex::new(BgBridgeSync::new()));
+            let ctrl_addr = start_internal_control_bridge(
+                ctrl_tx,
+                cc.egui_ctx.clone(),
+                Arc::clone(&bg_sync),
+            );
             app = app.with_control(ctrl_rx);
             if let Some(addr) = &ctrl_addr {
                 log::info!("effectcraft-android: internal live control bridge ready at {addr}");
@@ -567,18 +572,121 @@ fn run_android(
                 drawn: false,
                 last_lifecycle: 0,
                 last_cutout: (0, 0, 0, 0),
+                bg_sync,
                 touch_shell: touch_shell::TouchShellState::new(files_dir, config_dir, ctrl_addr),
             }))
         }),
     )
 }
 
+/// Keeps MCP tool calls instant (<10 ms) even when Android pauses `NativeActivity`'s render loop
+/// (e.g. while the user switches to Chrome / Google Gemini). Foreground edits snapshot into `fg_json`
+/// on pause; background edits run directly on `session` and sync right back into `app.session` on resume.
+struct BgBridgeSync {
+    session: effectcraft_engine::Session,
+    fg_json: Option<String>,
+    fg_rev: u64,
+    applied_fg_rev: u64,
+    bg_json: Option<String>,
+    bg_dirty: bool,
+}
+
+impl BgBridgeSync {
+    fn new() -> Self {
+        Self {
+            session: effectcraft_host::session(),
+            fg_json: None,
+            fg_rev: 0,
+            applied_fg_rev: 0,
+            bg_json: None,
+            bg_dirty: false,
+        }
+    }
+
+    fn pull_latest_fg(&mut self) {
+        if self.fg_rev != self.applied_fg_rev
+            && let Some(raw) = self.fg_json.as_deref()
+            && let Ok(proj) = effectcraft_engine::project::Project::from_json_transfer(raw)
+        {
+            self.session.project = Arc::new(proj);
+            self.session.revision = self.session.revision.wrapping_add(1);
+            self.applied_fg_rev = self.fg_rev;
+        }
+    }
+
+    fn execute_bg(&mut self, method: &str, params: &serde_json::Value) -> serde_json::Value {
+        self.pull_latest_fg();
+        match method {
+            "engine.commands" => {
+                let args = json!({
+                    "filter": params.get("filter"),
+                    "enabledOnly": params.get("enabledOnly"),
+                });
+                match self.session.execute("command.list", args) {
+                    Ok(v) => json!({"ok": true, "result": v}),
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                }
+            }
+            "engine.execute" | "ui.menu.invoke" => {
+                let id = params
+                    .get("command")
+                    .or_else(|| params.get("id"))
+                    .and_then(serde_json::Value::as_str);
+                let Some(id) = id else {
+                    return json!({"ok": false, "error": "missing `command`"});
+                };
+                let args = params
+                    .get("params")
+                    .cloned()
+                    .filter(|v| !v.is_null())
+                    .unwrap_or_else(|| json!({}));
+                let rev_before = self.session.revision;
+                match self.session.execute(id, args) {
+                    Ok(v) => {
+                        if self.session.revision != rev_before {
+                            self.bg_json = Some(self.session.project.to_json_compact());
+                            self.bg_dirty = true;
+                        }
+                        json!({"ok": true, "result": v})
+                    }
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                }
+            }
+            "ui.inspect" => {
+                let active_comp = self.session.active_comp_id().map(|c| c.0);
+                let selected: Vec<u64> = self
+                    .session
+                    .state
+                    .selected_layers
+                    .iter()
+                    .map(|l| l.0)
+                    .collect();
+                json!({
+                    "ok": true,
+                    "result": {
+                        "backgroundMode": true,
+                        "activeComp": active_comp,
+                        "selectedLayers": selected,
+                        "revision": self.session.revision,
+                    }
+                })
+            }
+            "ui.menu.list" | "ui.elements" => json!({"ok": true, "result": []}),
+            other => json!({
+                "ok": false,
+                "error": format!("`{other}` requires EffectCraft in foreground; all 771 engine commands (`execute_command` / `command_run` / `run_script`) work instantly in background")
+            }),
+        }
+    }
+}
+
 /// Internal loopback-only JSON-lines control listener wired directly into `EffectcraftApp::with_control`.
-/// `effectcraft_automation::BridgeClient::new(&addr, SignIn::None)` connects here so 100% of live
-/// UI + engine MCP tools (`screenshot`, `ui_click`, `command_run`, `render_frame`, etc.) work seamlessly.
+/// Executes live on the UI thread when EffectCraft is foreground, and falls back instantly (<10 ms)
+/// to `BgBridgeSync` whenever Android pauses the `NativeActivity` render loop.
 fn start_internal_control_bridge(
     tx: std::sync::mpsc::Sender<effectcraft_ui_egui::ControlRequest>,
     ctx: egui::Context,
+    bg_sync: Arc<Mutex<BgBridgeSync>>,
 ) -> Option<String> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let addr = listener.local_addr().ok()?.to_string();
@@ -588,9 +696,10 @@ fn start_internal_control_bridge(
             for stream in listener.incoming().flatten() {
                 let tx = tx.clone();
                 let ctx = ctx.clone();
+                let bg = Arc::clone(&bg_sync);
                 let _ = std::thread::Builder::new()
                     .name("ec-ctrl-conn".into())
-                    .spawn(move || serve_internal_control(stream, &tx, &ctx));
+                    .spawn(move || serve_internal_control(stream, &tx, &ctx, &bg));
             }
         });
     Some(addr)
@@ -600,6 +709,7 @@ fn serve_internal_control(
     mut stream: std::net::TcpStream,
     tx: &std::sync::mpsc::Sender<effectcraft_ui_egui::ControlRequest>,
     ctx: &egui::Context,
+    bg_sync: &Mutex<BgBridgeSync>,
 ) {
     use std::io::{BufRead, BufReader};
     let Ok(read_stream) = stream.try_clone() else { return };
@@ -620,16 +730,31 @@ fn serve_internal_control(
         line.clear();
         let method = msg.get("method").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
-        let (req, rx) = effectcraft_ui_egui::ControlRequest::new(method, params);
-        let abandoned = req.abandoned.clone();
-        if tx.send(req).is_err() {
-            break;
-        }
-        ctx.request_repaint();
-        let reply = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|_| {
-            abandoned.store(true, Ordering::SeqCst);
-            json!({"ok": false, "error": "timeout"})
-        });
+
+        // When Android pauses the UI thread (state == 1), skip waiting completely and answer in <10 ms.
+        let reply = if LIFECYCLE_STATE.load(Ordering::Acquire) != 0 {
+            bg_sync
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .execute_bg(&method, &params)
+        } else {
+            let (req, rx) = effectcraft_ui_egui::ControlRequest::new(method.clone(), params.clone());
+            let abandoned = req.abandoned.clone();
+            if tx.send(req).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+            match rx.recv_timeout(std::time::Duration::from_millis(2000)) {
+                Ok(v) => v,
+                Err(_) => {
+                    abandoned.store(true, Ordering::SeqCst);
+                    bg_sync
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .execute_bg(&method, &params)
+                }
+            }
+        };
         if writeln!(stream, "{reply}").is_err() || stream.flush().is_err() {
             break;
         }
@@ -643,6 +768,7 @@ struct AndroidAppShell {
     drawn: bool,
     last_lifecycle: i32,
     last_cutout: (i32, i32, i32, i32),
+    bg_sync: Arc<Mutex<BgBridgeSync>>,
     touch_shell: touch_shell::TouchShellState,
 }
 
@@ -724,11 +850,35 @@ impl AndroidAppShell {
             }
         }
 
+        // Apply any edits made by Gemini/Claude while EffectCraft was paused in background.
+        let pending_bg_proj = {
+            let mut sync = self.bg_sync.lock().unwrap_or_else(PoisonError::into_inner);
+            if sync.bg_dirty {
+                sync.bg_dirty = false;
+                sync.bg_json.take()
+            } else {
+                None
+            }
+        };
+        if let Some(raw) = pending_bg_proj
+            && let Ok(proj) = effectcraft_engine::project::Project::from_json_transfer(&raw)
+        {
+            self.app.session.project = Arc::new(proj);
+            self.app.session.revision = self.app.session.revision.wrapping_add(1);
+            log::info!("effectcraft-android: synced background MCP edits into live canvas");
+        }
+
         let state = LIFECYCLE_STATE.load(Ordering::Acquire);
         if state != self.last_lifecycle {
             self.last_lifecycle = state;
             log::info!("effectcraft-android: lifecycle state={state}");
             if state == 1 {
+                let snap = self.app.session.project.to_json_compact();
+                {
+                    let mut sync = self.bg_sync.lock().unwrap_or_else(PoisonError::into_inner);
+                    sync.fg_json = Some(snap);
+                    sync.fg_rev = sync.fg_rev.wrapping_add(1);
+                }
                 let _ = self.app.session.execute("edit.purge", json!({"what": "memory"}));
             }
         }

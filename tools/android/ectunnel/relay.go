@@ -238,6 +238,7 @@ func (c *wsConn) close() {
 type relayMsg struct {
 	Type       string `json:"type"`
 	ReqID      string `json:"reqId,omitempty"`
+	Full       bool   `json:"full,omitempty"`
 	Body       string `json:"body,omitempty"`
 	ToolsCount int    `json:"tools_count,omitempty"`
 	Tools      any    `json:"tools,omitempty"`
@@ -253,7 +254,7 @@ func forwardLocalMCP(localURL, localToken, body string) (string, error) {
 	if localToken != "" {
 		req.Header.Set("Authorization", "Bearer "+localToken)
 	}
-	client := &http.Client{Timeout: 50 * time.Second}
+	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -358,8 +359,12 @@ func runCloudRelay(ctx context.Context, relayURL, localAddr, localToken string) 
 			if json.Unmarshal(data, &msg) != nil || msg.Type != "rpc" || msg.ReqID == "" {
 				continue
 			}
-			go func(reqID, body string) {
-				respBody, err := forwardLocalMCP(localURL, localToken, body)
+			go func(reqID, body string, full bool) {
+				targetURL := localURL
+				if full {
+					targetURL += "?full=1"
+				}
+				respBody, err := forwardLocalMCP(targetURL, localToken, body)
 				if err != nil {
 					errJSON, _ := json.Marshal(map[string]any{
 						"jsonrpc": "2.0",
@@ -370,7 +375,7 @@ func runCloudRelay(ctx context.Context, relayURL, localAddr, localToken string) 
 				}
 				out, _ := json.Marshal(relayMsg{Type: "rpc_res", ReqID: reqID, Body: respBody})
 				_ = ws.writeFrame(0x1, out)
-			}(msg.ReqID, msg.Body)
+			}(msg.ReqID, msg.Body, msg.Full)
 		}
 
 		close(stopPing)
